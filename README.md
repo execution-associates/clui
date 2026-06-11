@@ -1,9 +1,8 @@
 # clui
 
-A ratatui TUI that renders Claude Code and Codex (OpenAI) usage limits the
-same way fulcrum's "Usage Limits" monitoring tab does: a grid of cards, each
-with a circular progress gauge, the limit name, and a human-friendly reset
-time.
+A ratatui TUI that renders Claude Code and Codex (OpenAI) usage limits as a
+grid of cards, each with a circular progress gauge, the limit name, and a
+human-friendly reset time.
 
 ```
  Claude Code · Usage Limits

@@ -53,7 +53,7 @@ struct Theme {
 }
 
 impl Theme {
-    // Mirrors fulcrum's gauge thresholds: <70% teal, 70-89% muted, >=90% destructive.
+    // Gauge thresholds: <70% teal, 70-89% muted, >=90% destructive.
     fn gauge_color(&self, pct: f64) -> Color {
         if pct >= 90.0 {
             self.gauge_high
@@ -270,7 +270,7 @@ fn failure_from_ureq(e: ureq::Error) -> FetchFailure {
     }
 }
 
-// ---------- Claude (same flow as fulcrum's server/routes/monitoring.ts) ----------
+// ---------- Claude ----------
 
 fn claude_token_from_json(raw: &str) -> Option<String> {
     let json = serde_json::from_str::<serde_json::Value>(raw).ok()?;
@@ -290,7 +290,7 @@ fn read_claude_token() -> Result<String, String> {
             return Ok(token);
         }
     }
-    // Fallback: GNOME keyring, same as fulcrum's Linux path.
+    // Fallback: GNOME keyring.
     if let Ok(out) = std::process::Command::new("secret-tool")
         .args(["lookup", "service", "Claude Code"])
         .output()
@@ -702,9 +702,9 @@ fn startup_delay(fetched_at: Option<DateTime<Utc>>) -> Duration {
     }
 }
 
-// ---------- formatting (fulcrum's usage-tab.tsx helpers) ----------
+// ---------- formatting ----------
 
-// "45m" / "2h 30m" — fulcrum's formatTimeRemaining.
+// "45m" / "2h 30m".
 fn format_time_remaining(reset: DateTime<Utc>) -> String {
     let mins = (reset - Utc::now()).num_minutes().max(0);
     if mins < 60 {
@@ -714,7 +714,7 @@ fn format_time_remaining(reset: DateTime<Utc>) -> String {
     }
 }
 
-// "14:30" / "Tomorrow 14:30" / "Wed 14:30" / "Dec 24 14:30" — fulcrum's formatResetDate.
+// "14:30" / "Tomorrow 14:30" / "Wed 14:30" / "Dec 24 14:30".
 fn format_reset_date(reset: DateTime<Utc>) -> String {
     let local = reset.with_timezone(&Local);
     let now = Local::now();
@@ -731,7 +731,7 @@ fn format_reset_date(reset: DateTime<Utc>) -> String {
     }
 }
 
-// Fulcrum's week-progress calculation (server/routes/monitoring.ts).
+// Percent of the 7-day window ending at `reset` that has elapsed.
 fn week_progress_percent(reset: DateTime<Utc>) -> i64 {
     let now = Utc::now();
     let week = chrono::Duration::days(7);
@@ -870,7 +870,7 @@ fn render_gauge(frame: &mut Frame, area: Rect, percent: f64, color: Color, ring_
         });
     frame.render_widget(canvas, area);
 
-    // Percentage centered in the ring's hole, like fulcrum's overlay text.
+    // Percentage centered in the ring's hole.
     let text = format!("{:.0}%", percent);
     let w = (text.len() as u16).min(area.width);
     let label_area = Rect {
