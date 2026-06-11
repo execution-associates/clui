@@ -5,6 +5,8 @@ edition = "2021"
 description = "TUI for Claude Code and Codex usage limits"
 license = "MIT"
 repository = "https://github.com/52labs/clui"
+keywords = ["tui", "claude", "codex", "usage", "ratatui"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 ratatui = "0.29"

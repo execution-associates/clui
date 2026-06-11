@@ -56,10 +56,22 @@ Same as [CodexBar](https://github.com/steipete/CodexBar)'s OAuth fetcher:
    (`pro` → "Pro 20x", `pro_lite` → "Pro 5x", else title-cased).
 
 
+## Install
+
+```sh
+cargo install clui
+```
+
+Or from a checkout:
+
+```sh
+cargo install --path .
+```
+
 ## Usage
 
 ```sh
-cargo run --release
+clui
 ```
 
 ```
