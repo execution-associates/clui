@@ -689,21 +689,29 @@ fn render_gauge(frame: &mut Frame, area: Rect, percent: f64, color: Color, ring_
         .marker(Marker::Braille)
         .x_bounds([-1.15, 1.15])
         .y_bounds([-1.15, 1.15])
-        .paint(|ctx| {
-            let steps = 720usize;
-            let radii = [0.80, 0.86, 0.92, 0.98];
+        .paint(move |ctx| {
+            // Fill the whole annulus by testing every Braille dot (2x4 per cell)
+            // against it, so ring cells render fully set instead of as sparse dots.
+            let (r_inner, r_outer) = (0.78, 1.0);
             let sweep = (percent.clamp(0.0, 100.0) / 100.0) * 360.0;
+            let dots_x = area.width as usize * 2;
+            let dots_y = area.height as usize * 4;
             let mut bg: Vec<(f64, f64)> = Vec::new();
             let mut fg: Vec<(f64, f64)> = Vec::new();
-            for i in 0..steps {
-                let t = i as f64 * 360.0 / steps as f64; // degrees clockwise from 12 o'clock
-                let theta = (90.0 - t).to_radians();
-                for r in radii {
-                    let point = (r * theta.cos(), r * theta.sin());
+            for iy in 0..dots_y {
+                let y = -1.15 + (iy as f64 + 0.5) * 2.3 / dots_y as f64;
+                for ix in 0..dots_x {
+                    let x = -1.15 + (ix as f64 + 0.5) * 2.3 / dots_x as f64;
+                    let r = (x * x + y * y).sqrt();
+                    if !(r_inner..=r_outer).contains(&r) {
+                        continue;
+                    }
+                    // degrees clockwise from 12 o'clock
+                    let t = x.atan2(y).to_degrees().rem_euclid(360.0);
                     if t < sweep {
-                        fg.push(point);
+                        fg.push((x, y));
                     } else {
-                        bg.push(point);
+                        bg.push((x, y));
                     }
                 }
             }
