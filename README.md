@@ -51,3 +51,9 @@ clui [OPTIONS]
 ```
 
 Keys: `q`/`Esc` quit, `r` refresh now, `t`/`T` next/previous theme.
+
+Successful fetches are cached in `~/.cache/clui/cache.json`, so a fresh
+launch paints immediately and quick restarts don't spend extra API requests
+(Anthropic rate-limits its usage endpoint aggressively). When a refresh
+fails while data is on screen, the retry is noted dimly next to the
+provider title rather than as an error.

@@ -29,6 +29,9 @@ use ratatui::{
 const BASE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 const MANUAL_SPACING: Duration = Duration::from_secs(5);
+// Cached results older than this aren't shown at startup (a passed reset
+// would make them actively wrong, not just stale).
+const CACHE_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const USER_AGENT: &str = concat!("clui/", env!("CARGO_PKG_VERSION"));
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const CODEX_REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
@@ -221,8 +224,17 @@ struct CodexUsage {
 }
 
 enum Msg {
-    Claude(Result<ClaudeUsage, String>),
-    Codex(Result<CodexUsage, String>),
+    Claude(Result<ClaudeUsage, PollError>),
+    Codex(Result<CodexUsage, PollError>),
+}
+
+// A failed poll, with enough structure for the UI to decide how loudly to
+// report it (rate limits are routine and shown dimly; real errors in red).
+#[derive(Clone)]
+struct PollError {
+    message: String,
+    rate_limited: bool,
+    retry_in: Duration,
 }
 
 struct FetchFailure {
@@ -555,6 +567,141 @@ fn fetch_codex() -> Result<CodexUsage, FetchFailure> {
     }
 }
 
+// ---------- disk cache ----------
+// Successful fetches are persisted so a fresh launch paints immediately and,
+// while the cache is younger than BASE_INTERVAL, skips the startup request —
+// Anthropic rate-limits the usage endpoint aggressively, and restarting the
+// TUI shouldn't cost a request.
+
+fn cache_path() -> PathBuf {
+    dirs::cache_dir().unwrap_or_default().join("clui/cache.json")
+}
+
+fn block_to_json(b: &UsageBlock) -> serde_json::Value {
+    let mut o = serde_json::Map::new();
+    o.insert("percent_used".into(), b.percent_used.into());
+    if let Some(r) = b.resets_at {
+        o.insert("resets_at".into(), r.to_rfc3339().into());
+    }
+    serde_json::Value::Object(o)
+}
+
+fn block_from_json(v: Option<&serde_json::Value>) -> Option<UsageBlock> {
+    let v = v?;
+    Some(UsageBlock {
+        percent_used: v.get("percent_used")?.as_f64()?,
+        resets_at: v
+            .get("resets_at")
+            .and_then(|r| r.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc)),
+    })
+}
+
+fn claude_to_json(u: &ClaudeUsage) -> serde_json::Value {
+    let mut o = serde_json::Map::new();
+    for (key, block) in [
+        ("five_hour", &u.five_hour),
+        ("seven_day", &u.seven_day),
+        ("seven_day_opus", &u.seven_day_opus),
+        ("seven_day_sonnet", &u.seven_day_sonnet),
+    ] {
+        if let Some(b) = block {
+            o.insert(key.into(), block_to_json(b));
+        }
+    }
+    serde_json::Value::Object(o)
+}
+
+fn claude_from_json(v: &serde_json::Value) -> ClaudeUsage {
+    ClaudeUsage {
+        five_hour: block_from_json(v.get("five_hour")),
+        seven_day: block_from_json(v.get("seven_day")),
+        seven_day_opus: block_from_json(v.get("seven_day_opus")),
+        seven_day_sonnet: block_from_json(v.get("seven_day_sonnet")),
+    }
+}
+
+fn codex_to_json(u: &CodexUsage) -> serde_json::Value {
+    let mut o = serde_json::Map::new();
+    if let Some(b) = &u.session {
+        o.insert("session".into(), block_to_json(b));
+    }
+    if let Some(b) = &u.weekly {
+        o.insert("weekly".into(), block_to_json(b));
+    }
+    if let Some(p) = &u.plan {
+        o.insert("plan".into(), p.clone().into());
+    }
+    serde_json::Value::Object(o)
+}
+
+fn codex_from_json(v: &serde_json::Value) -> CodexUsage {
+    CodexUsage {
+        session: block_from_json(v.get("session")),
+        weekly: block_from_json(v.get("weekly")),
+        plan: v.get("plan").and_then(|p| p.as_str()).map(str::to_string),
+    }
+}
+
+struct Cached<T> {
+    data: T,
+    fetched_at: DateTime<Utc>,
+}
+
+struct DiskCache {
+    path: PathBuf,
+    root: serde_json::Value,
+}
+
+impl DiskCache {
+    fn load() -> Self {
+        let path = cache_path();
+        let root = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| serde_json::json!({}));
+        Self { path, root }
+    }
+
+    fn provider<T>(&self, key: &str, parse: impl Fn(&serde_json::Value) -> T) -> Option<Cached<T>> {
+        let v = self.root.get(key)?;
+        let fetched_at = v
+            .get("fetched_at")?
+            .as_str()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())?
+            .with_timezone(&Utc);
+        let age = (Utc::now() - fetched_at).to_std().unwrap_or(Duration::ZERO);
+        (age <= CACHE_MAX_AGE).then(|| Cached {
+            data: parse(v),
+            fetched_at,
+        })
+    }
+
+    fn store(&mut self, key: &str, mut value: serde_json::Value) {
+        value["fetched_at"] = Utc::now().to_rfc3339().into();
+        self.root[key] = value;
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(raw) = serde_json::to_string(&self.root) {
+            let _ = std::fs::write(&self.path, raw);
+        }
+    }
+}
+
+// Hold the first fetch until the cached result turns BASE_INTERVAL old.
+fn startup_delay(fetched_at: Option<DateTime<Utc>>) -> Duration {
+    let Some(t) = fetched_at else {
+        return Duration::ZERO;
+    };
+    match (Utc::now() - t).to_std() {
+        Ok(age) => BASE_INTERVAL.saturating_sub(age),
+        Err(_) => Duration::ZERO, // timestamp in the future: clock skew, just fetch
+    }
+}
+
 // ---------- formatting (fulcrum's usage-tab.tsx helpers) ----------
 
 // "45m" / "2h 30m" — fulcrum's formatTimeRemaining.
@@ -790,7 +937,7 @@ enum Row {
 }
 
 struct Provider {
-    error: Option<String>,
+    error: Option<PollError>,
     cards: Option<Vec<Card>>,
     title: Line<'static>,
 }
@@ -799,11 +946,14 @@ fn provider_rows(p: Provider, rows: &mut Vec<Row>, theme: &Theme) {
     let mut title = p.title;
     if p.cards.is_some() {
         if let Some(err) = &p.error {
-            // Stale data still shown; surface the fetch error inline on the title.
-            title.push_span(Span::styled(
-                format!("  ({err})"),
-                Style::default().fg(theme.error),
-            ));
+            // Stale data stays up; note the failed refresh quietly in dim —
+            // retries are routine and shouldn't read like alarms.
+            let note = if err.rate_limited {
+                format!("  · rate limited, retrying in {}", format_delay(err.retry_in))
+            } else {
+                format!("  · refresh failed, retrying in {}", format_delay(err.retry_in))
+            };
+            title.push_span(Span::styled(note, Style::default().fg(theme.dim)));
         }
     }
     rows.push(Row::Title(title));
@@ -819,16 +969,20 @@ fn provider_rows(p: Provider, rows: &mut Vec<Row>, theme: &Theme) {
                 cards = rest;
             }
         }
-        (None, Some(err)) => rows.push(Row::Notice(err, theme.error)),
+        (None, Some(err)) if err.rate_limited => rows.push(Row::Notice(
+            format!("Rate limited — retrying in {}", format_delay(err.retry_in)),
+            theme.dim,
+        )),
+        (None, Some(err)) => rows.push(Row::Notice(err.message, theme.error)),
         (None, None) => rows.push(Row::Notice("Loading…".into(), theme.dim)),
     }
 }
 
 struct App {
     claude: Option<ClaudeUsage>,
-    claude_error: Option<String>,
+    claude_error: Option<PollError>,
     codex: Option<CodexUsage>,
-    codex_error: Option<String>,
+    codex_error: Option<PollError>,
     last_updated: Option<DateTime<Local>>,
     themes: Vec<Theme>,
     theme_idx: usize,
@@ -933,8 +1087,14 @@ fn render_app(frame: &mut Frame, app: &App) {
         Span::styled(format!("theme: {}", theme.name), Style::default().fg(theme.dim)),
     ];
     if let Some(t) = app.last_updated {
+        // Cached results can predate today; include the date when they do.
+        let stamp = if t.date_naive() == Local::now().date_naive() {
+            t.format("%H:%M:%S").to_string()
+        } else {
+            format!("{} {} {}", t.format("%b"), t.day(), t.format("%H:%M"))
+        };
         footer.push(Span::styled(
-            format!("  ·  updated {}", t.format("%H:%M:%S")),
+            format!("  ·  updated {stamp}"),
             Style::default().fg(theme.dim),
         ));
     }
@@ -951,16 +1111,17 @@ struct Poller {
 }
 
 impl Poller {
-    fn new() -> Self {
+    // A fresh disk cache pushes the first fetch out via `initial_delay`.
+    fn new(initial_delay: Duration) -> Self {
         Self {
-            next: Instant::now(),
+            next: Instant::now() + initial_delay,
             backoff: BASE_INTERVAL,
             rate_limited: false,
             last_attempt: None,
         }
     }
 
-    fn poll<T>(&mut self, fetch: impl FnOnce() -> Result<T, FetchFailure>) -> Option<Result<T, String>> {
+    fn poll<T>(&mut self, fetch: impl FnOnce() -> Result<T, FetchFailure>) -> Option<Result<T, PollError>> {
         if Instant::now() < self.next {
             return None;
         }
@@ -982,11 +1143,11 @@ impl Poller {
                     BASE_INTERVAL
                 };
                 self.next = Instant::now() + delay;
-                Some(Err(format!(
-                    "{} — retrying in {}",
-                    failure.message,
-                    format_delay(delay)
-                )))
+                Some(Err(PollError {
+                    message: failure.message,
+                    rate_limited: failure.rate_limited,
+                    retry_in: delay,
+                }))
             }
         }
     }
@@ -1122,18 +1283,40 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
+    // Seed the UI from the disk cache so a fresh launch paints immediately
+    // and doesn't spend a request while the cached data is still fresh.
+    let mut cache = DiskCache::load();
+    let claude_cached = cache.provider("claude", claude_from_json);
+    let codex_cached = cache.provider("codex", codex_from_json);
+    let claude_delay = startup_delay(claude_cached.as_ref().map(|c| c.fetched_at));
+    let codex_delay = startup_delay(codex_cached.as_ref().map(|c| c.fetched_at));
+    let cached_at = claude_cached
+        .as_ref()
+        .map(|c| c.fetched_at)
+        .into_iter()
+        .chain(codex_cached.as_ref().map(|c| c.fetched_at))
+        .max();
+    let claude_seed = claude_cached.map(|c| c.data);
+    let codex_seed = codex_cached.map(|c| c.data);
+
     let (tx_msg, rx_msg) = mpsc::channel::<Msg>();
     let (tx_cmd, rx_cmd) = mpsc::channel::<()>();
     thread::spawn(move || {
-        let mut claude = Poller::new();
-        let mut codex = Poller::new();
+        let mut claude = Poller::new(claude_delay);
+        let mut codex = Poller::new(codex_delay);
         loop {
             if let Some(result) = claude.poll(fetch_claude) {
+                if let Ok(data) = &result {
+                    cache.store("claude", claude_to_json(data));
+                }
                 if tx_msg.send(Msg::Claude(result)).is_err() {
                     return;
                 }
             }
             if let Some(result) = codex.poll(fetch_codex) {
+                if let Ok(data) = &result {
+                    cache.store("codex", codex_to_json(data));
+                }
                 if tx_msg.send(Msg::Codex(result)).is_err() {
                     return;
                 }
@@ -1160,11 +1343,11 @@ fn main() -> io::Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
 
     let mut app = App {
-        claude: None,
+        claude: claude_seed,
         claude_error: None,
-        codex: None,
+        codex: codex_seed,
         codex_error: None,
-        last_updated: None,
+        last_updated: cached_at.map(|t| t.with_timezone(&Local)),
         themes,
         theme_idx,
     };
