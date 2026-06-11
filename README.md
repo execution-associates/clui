@@ -65,7 +65,9 @@ Same as [CodexBar](https://github.com/steipete/CodexBar)'s OAuth fetcher:
 - Subtitles use fulcrum's exact formats: `Resets in 2h 30m`,
   `Resets Tomorrow 14:30` / `Wed 14:30` / `Dec 24 14:30`, and
   `N% through week` for the 7-day card.
-- Auto-refreshes every 15s (fulcrum's server cache TTL).
+- Auto-refreshes every 60s. On HTTP 429 it backs off exponentially (up to
+  15 min), honoring `Retry-After`; manual refresh (`r`) is rate-limited too
+  and never bypasses a backoff.
 
 ## Usage
 

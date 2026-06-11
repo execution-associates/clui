@@ -1,4 +1,10 @@
-use std::{io, path::PathBuf, sync::mpsc, thread, time::Duration};
+use std::{
+    io,
+    path::PathBuf,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Datelike, Local, SecondsFormat, Utc};
 use crossterm::{
@@ -19,7 +25,10 @@ use ratatui::{
     Frame, Terminal,
 };
 
-const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+// Usage limits move slowly; poll gently so we never burden the APIs.
+const BASE_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
+const MANUAL_SPACING: Duration = Duration::from_secs(5);
 const RING_BG: Color = Color::Indexed(237);
 const USER_AGENT: &str = "clui/0.1.0";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
@@ -61,6 +70,39 @@ struct CodexUsage {
 enum Msg {
     Claude(Result<ClaudeUsage, String>),
     Codex(Result<CodexUsage, String>),
+}
+
+struct FetchFailure {
+    message: String,
+    rate_limited: bool,
+    retry_after: Option<Duration>,
+}
+
+impl FetchFailure {
+    fn other(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            rate_limited: false,
+            retry_after: None,
+        }
+    }
+}
+
+fn failure_from_ureq(e: ureq::Error) -> FetchFailure {
+    match e {
+        ureq::Error::Status(429, resp) => FetchFailure {
+            message: "Rate limited (HTTP 429)".into(),
+            rate_limited: true,
+            retry_after: resp
+                .header("retry-after")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(Duration::from_secs),
+        },
+        ureq::Error::Status(code, _) => {
+            FetchFailure::other(format!("Failed to load usage data: HTTP {code}"))
+        }
+        other => FetchFailure::other(format!("Failed to load usage data: {other}")),
+    }
 }
 
 // ---------- Claude (same flow as fulcrum's server/routes/monitoring.ts) ----------
@@ -112,8 +154,8 @@ fn parse_claude_block(value: Option<&serde_json::Value>) -> Option<UsageBlock> {
     })
 }
 
-fn fetch_claude() -> Result<ClaudeUsage, String> {
-    let token = read_claude_token()?;
+fn fetch_claude() -> Result<ClaudeUsage, FetchFailure> {
+    let token = read_claude_token().map_err(FetchFailure::other)?;
     let resp = ureq::get("https://api.anthropic.com/api/oauth/usage")
         .set("Content-Type", "application/json")
         .set("User-Agent", USER_AGENT)
@@ -121,13 +163,10 @@ fn fetch_claude() -> Result<ClaudeUsage, String> {
         .set("anthropic-beta", "oauth-2025-04-20")
         .timeout(Duration::from_secs(10))
         .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(code, _) => format!("Failed to load usage data: HTTP {code}"),
-            other => format!("Failed to load usage data: {other}"),
-        })?;
+        .map_err(failure_from_ureq)?;
     let json: serde_json::Value = resp
         .into_json()
-        .map_err(|e| format!("Failed to load usage data: {e}"))?;
+        .map_err(|e| FetchFailure::other(format!("Failed to load usage data: {e}")))?;
     Ok(ClaudeUsage {
         five_hour: parse_claude_block(json.get("five_hour")),
         seven_day: parse_claude_block(json.get("seven_day")),
@@ -170,7 +209,18 @@ fn parse_codex_window(value: Option<&serde_json::Value>) -> Option<(i64, UsageBl
 
 enum CodexFetchError {
     Unauthorized,
-    Other(String),
+    Failure(FetchFailure),
+}
+
+impl CodexFetchError {
+    fn into_failure(self) -> FetchFailure {
+        match self {
+            CodexFetchError::Unauthorized => {
+                FetchFailure::other("Unauthorized. Run `codex` to re-authenticate.")
+            }
+            CodexFetchError::Failure(f) => f,
+        }
+    }
 }
 
 fn request_codex_usage(
@@ -187,14 +237,13 @@ fn request_codex_usage(
     }
     let resp = req.call().map_err(|e| match e {
         ureq::Error::Status(401 | 403, _) => CodexFetchError::Unauthorized,
-        ureq::Error::Status(code, _) => {
-            CodexFetchError::Other(format!("Failed to load usage data: HTTP {code}"))
-        }
-        other => CodexFetchError::Other(format!("Failed to load usage data: {other}")),
+        other => CodexFetchError::Failure(failure_from_ureq(other)),
     })?;
-    let json: serde_json::Value = resp
-        .into_json()
-        .map_err(|e| CodexFetchError::Other(format!("Failed to load usage data: {e}")))?;
+    let json: serde_json::Value = resp.into_json().map_err(|e| {
+        CodexFetchError::Failure(FetchFailure::other(format!(
+            "Failed to load usage data: {e}"
+        )))
+    })?;
 
     // Smaller window is the 5h session, larger the weekly (CodexBar's normalizer).
     let mut windows: Vec<(i64, UsageBlock)> = [
@@ -299,12 +348,12 @@ fn refresh_codex_tokens(
     Ok(access)
 }
 
-fn fetch_codex() -> Result<CodexUsage, String> {
+fn fetch_codex() -> Result<CodexUsage, FetchFailure> {
     let path = codex_auth_path();
     let raw = std::fs::read_to_string(&path)
-        .map_err(|_| "Not available. Run `codex` to sign in.".to_string())?;
-    let mut auth: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("bad auth.json: {e}"))?;
+        .map_err(|_| FetchFailure::other("Not available. Run `codex` to sign in."))?;
+    let mut auth: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| FetchFailure::other(format!("bad auth.json: {e}")))?;
 
     // Plain API-key auth: use it directly, no refresh, no account header.
     if let Some(key) = auth
@@ -312,16 +361,13 @@ fn fetch_codex() -> Result<CodexUsage, String> {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
     {
-        return request_codex_usage(key, None).map_err(|e| match e {
-            CodexFetchError::Unauthorized => "Unauthorized. Run `codex` to re-authenticate.".into(),
-            CodexFetchError::Other(msg) => msg,
-        });
+        return request_codex_usage(key, None).map_err(CodexFetchError::into_failure);
     }
 
     let mut access = auth
         .pointer("/tokens/access_token")
         .and_then(|v| v.as_str())
-        .ok_or("Not available. Run `codex` to sign in.")?
+        .ok_or_else(|| FetchFailure::other("Not available. Run `codex` to sign in."))?
         .to_string();
     let account_id = auth
         .pointer("/tokens/account_id")
@@ -346,19 +392,13 @@ fn fetch_codex() -> Result<CodexUsage, String> {
     match request_codex_usage(&access, account_id.as_deref()) {
         Ok(usage) => Ok(usage),
         Err(CodexFetchError::Unauthorized) if !refreshed => {
-            let new_access = refresh_codex_tokens(&path, &mut auth)
-                .map_err(|_| "Unauthorized. Run `codex` to re-authenticate.".to_string())?;
-            request_codex_usage(&new_access, account_id.as_deref()).map_err(|e| match e {
-                CodexFetchError::Unauthorized => {
-                    "Unauthorized. Run `codex` to re-authenticate.".into()
-                }
-                CodexFetchError::Other(msg) => msg,
-            })
+            let new_access = refresh_codex_tokens(&path, &mut auth).map_err(|_| {
+                FetchFailure::other("Unauthorized. Run `codex` to re-authenticate.")
+            })?;
+            request_codex_usage(&new_access, account_id.as_deref())
+                .map_err(CodexFetchError::into_failure)
         }
-        Err(CodexFetchError::Unauthorized) => {
-            Err("Unauthorized. Run `codex` to re-authenticate.".into())
-        }
-        Err(CodexFetchError::Other(msg)) => Err(msg),
+        Err(e) => Err(e.into_failure()),
     }
 }
 
@@ -716,19 +756,110 @@ fn render_app(frame: &mut Frame, app: &App) {
     frame.render_widget(Paragraph::new(Line::from(footer)), outer[1]);
 }
 
+// Per-provider schedule: 60s cadence normally; on HTTP 429 back off
+// exponentially (up to 15 min), honoring Retry-After when the server sends one.
+struct Poller {
+    next: Instant,
+    backoff: Duration,
+    rate_limited: bool,
+    last_attempt: Option<Instant>,
+}
+
+impl Poller {
+    fn new() -> Self {
+        Self {
+            next: Instant::now(),
+            backoff: BASE_INTERVAL,
+            rate_limited: false,
+            last_attempt: None,
+        }
+    }
+
+    fn poll<T>(&mut self, fetch: impl FnOnce() -> Result<T, FetchFailure>) -> Option<Result<T, String>> {
+        if Instant::now() < self.next {
+            return None;
+        }
+        self.last_attempt = Some(Instant::now());
+        match fetch() {
+            Ok(data) => {
+                self.backoff = BASE_INTERVAL;
+                self.rate_limited = false;
+                self.next = Instant::now() + BASE_INTERVAL;
+                Some(Ok(data))
+            }
+            Err(failure) => {
+                self.rate_limited = failure.rate_limited;
+                let delay = if failure.rate_limited {
+                    self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
+                    self.backoff.max(failure.retry_after.unwrap_or(Duration::ZERO))
+                } else {
+                    self.backoff = BASE_INTERVAL;
+                    BASE_INTERVAL
+                };
+                self.next = Instant::now() + delay;
+                Some(Err(format!(
+                    "{} — retrying in {}",
+                    failure.message,
+                    format_delay(delay)
+                )))
+            }
+        }
+    }
+
+    // Manual refresh: pull the next fetch forward, but never bypass a 429
+    // backoff and never fire more often than MANUAL_SPACING.
+    fn request_now(&mut self) {
+        if self.rate_limited {
+            return;
+        }
+        let earliest = self
+            .last_attempt
+            .map(|t| t + MANUAL_SPACING)
+            .unwrap_or_else(Instant::now)
+            .max(Instant::now());
+        self.next = self.next.min(earliest);
+    }
+}
+
+fn format_delay(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 120 {
+        format!("{secs}s")
+    } else {
+        format!("{}m", secs.div_ceil(60))
+    }
+}
+
 fn main() -> io::Result<()> {
     let (tx_msg, rx_msg) = mpsc::channel::<Msg>();
     let (tx_cmd, rx_cmd) = mpsc::channel::<()>();
-    thread::spawn(move || loop {
-        if tx_msg.send(Msg::Claude(fetch_claude())).is_err() {
-            return;
-        }
-        if tx_msg.send(Msg::Codex(fetch_codex())).is_err() {
-            return;
-        }
-        match rx_cmd.recv_timeout(REFRESH_INTERVAL) {
-            Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+    thread::spawn(move || {
+        let mut claude = Poller::new();
+        let mut codex = Poller::new();
+        loop {
+            if let Some(result) = claude.poll(fetch_claude) {
+                if tx_msg.send(Msg::Claude(result)).is_err() {
+                    return;
+                }
+            }
+            if let Some(result) = codex.poll(fetch_codex) {
+                if tx_msg.send(Msg::Codex(result)).is_err() {
+                    return;
+                }
+            }
+            let sleep = claude
+                .next
+                .min(codex.next)
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(100));
+            match rx_cmd.recv_timeout(sleep) {
+                Ok(()) => {
+                    claude.request_now();
+                    codex.request_now();
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
         }
     });
 
