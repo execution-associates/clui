@@ -1,6 +1,6 @@
 use std::{
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -29,21 +29,174 @@ use ratatui::{
 const BASE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 const MANUAL_SPACING: Duration = Duration::from_secs(5);
-const RING_BG: Color = Color::Indexed(237);
 const USER_AGENT: &str = "clui/0.1.0";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const CODEX_REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
-// Mirrors fulcrum's gauge thresholds: <70% teal, 70-89% muted, >=90% destructive.
-fn gauge_color(pct: f64) -> Color {
-    if pct >= 90.0 {
-        Color::Red
-    } else if pct >= 70.0 {
-        Color::Gray
-    } else {
-        Color::Cyan
+// ---------- themes ----------
+
+#[derive(Clone)]
+struct Theme {
+    name: String,
+    gauge_low: Color,  // < 70% used
+    gauge_mid: Color,  // 70–89%
+    gauge_high: Color, // >= 90%
+    ring_bg: Color,
+    accent: Color,
+    dim: Color,
+    error: Color,
+    border: Color,
+}
+
+impl Theme {
+    // Mirrors fulcrum's gauge thresholds: <70% teal, 70-89% muted, >=90% destructive.
+    fn gauge_color(&self, pct: f64) -> Color {
+        if pct >= 90.0 {
+            self.gauge_high
+        } else if pct >= 70.0 {
+            self.gauge_mid
+        } else {
+            self.gauge_low
+        }
     }
+}
+
+fn rgb(hex: u32) -> Color {
+    Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+fn builtin_themes() -> Vec<Theme> {
+    vec![
+        Theme {
+            name: "default".into(),
+            gauge_low: Color::Cyan,
+            gauge_mid: Color::Gray,
+            gauge_high: Color::Red,
+            ring_bg: Color::Indexed(237),
+            accent: Color::Cyan,
+            dim: Color::DarkGray,
+            error: Color::Red,
+            border: Color::DarkGray,
+        },
+        Theme {
+            name: "dracula".into(),
+            gauge_low: rgb(0x50fa7b),
+            gauge_mid: rgb(0xf1fa8c),
+            gauge_high: rgb(0xff5555),
+            ring_bg: rgb(0x44475a),
+            accent: rgb(0xbd93f9),
+            dim: rgb(0x6272a4),
+            error: rgb(0xff5555),
+            border: rgb(0x6272a4),
+        },
+        Theme {
+            name: "gruvbox".into(),
+            gauge_low: rgb(0xb8bb26),
+            gauge_mid: rgb(0xfabd2f),
+            gauge_high: rgb(0xfb4934),
+            ring_bg: rgb(0x3c3836),
+            accent: rgb(0x83a598),
+            dim: rgb(0x928374),
+            error: rgb(0xfb4934),
+            border: rgb(0x665c54),
+        },
+        Theme {
+            name: "nord".into(),
+            gauge_low: rgb(0x88c0d0),
+            gauge_mid: rgb(0xebcb8b),
+            gauge_high: rgb(0xbf616a),
+            ring_bg: rgb(0x3b4252),
+            accent: rgb(0x81a1c1),
+            dim: rgb(0x4c566a),
+            error: rgb(0xbf616a),
+            border: rgb(0x4c566a),
+        },
+        Theme {
+            name: "solarized".into(),
+            gauge_low: rgb(0x2aa198),
+            gauge_mid: rgb(0xb58900),
+            gauge_high: rgb(0xdc322f),
+            ring_bg: rgb(0x073642),
+            accent: rgb(0x268bd2),
+            dim: rgb(0x586e75),
+            error: rgb(0xdc322f),
+            border: rgb(0x586e75),
+        },
+        Theme {
+            name: "mono".into(),
+            gauge_low: Color::Gray,
+            gauge_mid: Color::White,
+            gauge_high: Color::White,
+            ring_bg: Color::Indexed(236),
+            accent: Color::White,
+            dim: Color::DarkGray,
+            error: Color::White,
+            border: Color::DarkGray,
+        },
+    ]
+}
+
+// Colors accept ratatui names ("cyan"), hex ("#ff5555"), or 256-color indexes (237).
+fn parse_color(v: &serde_json::Value) -> Option<Color> {
+    if let Some(n) = v.as_u64() {
+        return u8::try_from(n).ok().map(Color::Indexed);
+    }
+    v.as_str()?.trim().parse::<Color>().ok()
+}
+
+// Custom themes: a JSON object mapping theme name → color overrides, e.g.
+//   { "neon": { "base": "mono", "gauge_low": "#39ff14", "accent": 213 } }
+// Unset fields inherit from `base` (default: "default"); a custom theme with
+// the same name as a built-in replaces it.
+fn load_custom_themes(path: &Path, themes: &mut Vec<Theme>) -> Result<(), String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let json: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+    let map = json
+        .as_object()
+        .ok_or_else(|| format!("{}: top level must be an object", path.display()))?;
+    for (name, spec) in map {
+        let spec = spec
+            .as_object()
+            .ok_or_else(|| format!("theme `{name}` must be an object"))?;
+        let base_name = spec
+            .get("base")
+            .and_then(|v| v.as_str())
+            .unwrap_or("default");
+        let base = themes
+            .iter()
+            .find(|t| t.name == base_name)
+            .ok_or_else(|| format!("theme `{name}`: unknown base `{base_name}`"))?
+            .clone();
+        let field = |key: &str, fallback: Color| match spec.get(key) {
+            None => Ok(fallback),
+            Some(v) => parse_color(v)
+                .ok_or_else(|| format!("theme `{name}`: invalid color for `{key}`: {v}")),
+        };
+        let theme = Theme {
+            name: name.clone(),
+            gauge_low: field("gauge_low", base.gauge_low)?,
+            gauge_mid: field("gauge_mid", base.gauge_mid)?,
+            gauge_high: field("gauge_high", base.gauge_high)?,
+            ring_bg: field("ring_bg", base.ring_bg)?,
+            accent: field("accent", base.accent)?,
+            dim: field("dim", base.dim)?,
+            error: field("error", base.error)?,
+            border: field("border", base.border)?,
+        };
+        match themes.iter_mut().find(|t| t.name == *name) {
+            Some(existing) => *existing = theme,
+            None => themes.push(theme),
+        }
+    }
+    Ok(())
+}
+
+fn default_themes_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_default()
+        .join("clui/themes.json")
 }
 
 #[derive(Clone, Debug)]
@@ -531,7 +684,7 @@ fn build_codex_cards(data: &CodexUsage) -> Vec<Card> {
 
 // ---------- rendering ----------
 
-fn render_gauge(frame: &mut Frame, area: Rect, percent: f64, color: Color) {
+fn render_gauge(frame: &mut Frame, area: Rect, percent: f64, color: Color, ring_bg: Color) {
     let canvas = Canvas::default()
         .marker(Marker::Braille)
         .x_bounds([-1.15, 1.15])
@@ -556,7 +709,7 @@ fn render_gauge(frame: &mut Frame, area: Rect, percent: f64, color: Color) {
             }
             ctx.draw(&Points {
                 coords: &bg,
-                color: RING_BG,
+                color: ring_bg,
             });
             ctx.draw(&Points { coords: &fg, color });
         });
@@ -577,11 +730,11 @@ fn render_gauge(frame: &mut Frame, area: Rect, percent: f64, color: Color) {
     );
 }
 
-fn render_card(frame: &mut Frame, area: Rect, card: &Card) {
+fn render_card(frame: &mut Frame, area: Rect, card: &Card, theme: &Theme) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray));
+        .border_style(Style::default().fg(theme.border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width < 10 || inner.height < 3 {
@@ -599,7 +752,13 @@ fn render_card(frame: &mut Frame, area: Rect, card: &Card) {
         ])
         .split(inner);
 
-    render_gauge(frame, chunks[0], card.percent, gauge_color(card.percent));
+    render_gauge(
+        frame,
+        chunks[0],
+        card.percent,
+        theme.gauge_color(card.percent),
+        theme.ring_bg,
+    );
 
     let text_area = chunks[2];
     let pad = text_area.height.saturating_sub(3) / 2;
@@ -611,7 +770,7 @@ fn render_card(frame: &mut Frame, area: Rect, card: &Card) {
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled(
         card.subtitle.clone(),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(theme.dim),
     )));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), text_area);
 }
@@ -628,21 +787,21 @@ struct Provider {
     title: Line<'static>,
 }
 
-fn provider_rows(p: Provider, rows: &mut Vec<Row>) {
+fn provider_rows(p: Provider, rows: &mut Vec<Row>, theme: &Theme) {
     let mut title = p.title;
     if p.cards.is_some() {
         if let Some(err) = &p.error {
             // Stale data still shown; surface the fetch error inline on the title.
             title.push_span(Span::styled(
                 format!("  ({err})"),
-                Style::default().fg(Color::Red),
+                Style::default().fg(theme.error),
             ));
         }
     }
     rows.push(Row::Title(title));
     match (p.cards, p.error) {
         (Some(cards), _) if cards.is_empty() => {
-            rows.push(Row::Notice("No usage limits reported.".into(), Color::DarkGray));
+            rows.push(Row::Notice("No usage limits reported.".into(), theme.dim));
         }
         (Some(cards), _) => {
             let mut cards = cards;
@@ -652,8 +811,8 @@ fn provider_rows(p: Provider, rows: &mut Vec<Row>) {
                 cards = rest;
             }
         }
-        (None, Some(err)) => rows.push(Row::Notice(err, Color::Red)),
-        (None, None) => rows.push(Row::Notice("Loading…".into(), Color::DarkGray)),
+        (None, Some(err)) => rows.push(Row::Notice(err, theme.error)),
+        (None, None) => rows.push(Row::Notice("Loading…".into(), theme.dim)),
     }
 }
 
@@ -663,9 +822,23 @@ struct App {
     codex: Option<CodexUsage>,
     codex_error: Option<String>,
     last_updated: Option<DateTime<Local>>,
+    themes: Vec<Theme>,
+    theme_idx: usize,
+}
+
+impl App {
+    fn theme(&self) -> &Theme {
+        &self.themes[self.theme_idx]
+    }
+
+    fn cycle_theme(&mut self, step: isize) {
+        let len = self.themes.len() as isize;
+        self.theme_idx = (self.theme_idx as isize + step).rem_euclid(len) as usize;
+    }
 }
 
 fn render_app(frame: &mut Frame, app: &App) {
+    let theme = app.theme();
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(0), Constraint::Length(1)])
@@ -674,7 +847,7 @@ fn render_app(frame: &mut Frame, app: &App) {
     let codex_title = match app.codex.as_ref().and_then(|c| c.plan.as_deref()) {
         Some(plan) => Line::from(vec![
             Span::styled(" Codex ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(format!("· {plan}"), Style::default().fg(Color::DarkGray)),
+            Span::styled(format!("· {plan}"), Style::default().fg(theme.dim)),
         ]),
         None => Line::from(Span::styled(
             " Codex",
@@ -692,10 +865,11 @@ fn render_app(frame: &mut Frame, app: &App) {
                     " Claude Code ",
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("· Usage Limits", Style::default().fg(Color::DarkGray)),
+                Span::styled("· Usage Limits", Style::default().fg(theme.dim)),
             ]),
         },
         &mut rows,
+        theme,
     );
     provider_rows(
         Provider {
@@ -704,6 +878,7 @@ fn render_app(frame: &mut Frame, app: &App) {
             title: codex_title,
         },
         &mut rows,
+        theme,
     );
 
     let constraints: Vec<Constraint> = rows
@@ -728,7 +903,7 @@ fn render_app(frame: &mut Frame, app: &App) {
                     .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
                     .split(*chunk);
                 for (i, card) in cards.iter().enumerate() {
-                    render_card(frame, cols[i], card);
+                    render_card(frame, cols[i], card, theme);
                 }
             }
             Row::Notice(text, color) => frame.render_widget(
@@ -742,15 +917,17 @@ fn render_app(frame: &mut Frame, app: &App) {
     }
 
     let mut footer = vec![
-        Span::styled(" q ", Style::default().fg(Color::Cyan)),
-        Span::styled("quit  ", Style::default().fg(Color::DarkGray)),
-        Span::styled("r ", Style::default().fg(Color::Cyan)),
-        Span::styled("refresh", Style::default().fg(Color::DarkGray)),
+        Span::styled(" q ", Style::default().fg(theme.accent)),
+        Span::styled("quit  ", Style::default().fg(theme.dim)),
+        Span::styled("r ", Style::default().fg(theme.accent)),
+        Span::styled("refresh  ", Style::default().fg(theme.dim)),
+        Span::styled("t ", Style::default().fg(theme.accent)),
+        Span::styled(format!("theme: {}", theme.name), Style::default().fg(theme.dim)),
     ];
     if let Some(t) = app.last_updated {
         footer.push(Span::styled(
             format!("  ·  updated {}", t.format("%H:%M:%S")),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme.dim),
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(footer)), outer[1]);
@@ -830,7 +1007,113 @@ fn format_delay(d: Duration) -> String {
     }
 }
 
+// ---------- cli ----------
+
+const HELP: &str = "\
+clui — TUI for Claude Code and Codex usage limits
+
+USAGE
+  clui [OPTIONS]
+
+OPTIONS
+  -t, --theme <NAME>        Color theme to start with (default: default)
+      --themes-file <PATH>  Custom themes JSON (default: ~/.config/clui/themes.json)
+      --list-themes         Print available themes and exit
+  -h, --help                Show this help
+  -V, --version             Show version
+
+KEYS
+  q/Esc quit · r refresh · t/T next/previous theme
+
+CUSTOM THEMES
+  The themes file maps theme names to color overrides. Colors are ratatui
+  color names (\"cyan\", \"darkgray\"), hex (\"#ff5555\"), or 256-color indexes
+  (237). Unset fields inherit from `base` (default: \"default\"). Fields:
+  gauge_low, gauge_mid, gauge_high, ring_bg, accent, dim, error, border.
+
+    { \"neon\": { \"base\": \"mono\", \"gauge_low\": \"#39ff14\", \"accent\": 213 } }
+";
+
+struct Cli {
+    theme: Option<String>,
+    themes_file: Option<PathBuf>,
+    list_themes: bool,
+}
+
+fn parse_cli() -> Result<Cli, String> {
+    let mut cli = Cli {
+        theme: None,
+        themes_file: None,
+        list_themes: false,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) => (f.to_string(), Some(v.to_string())),
+            None => (arg, None),
+        };
+        let mut value = |inline: Option<String>| {
+            inline
+                .or_else(|| args.next())
+                .ok_or_else(|| format!("{flag} requires a value"))
+        };
+        match flag.as_str() {
+            "-t" | "--theme" => cli.theme = Some(value(inline)?),
+            "--themes-file" => cli.themes_file = Some(PathBuf::from(value(inline)?)),
+            "--list-themes" => cli.list_themes = true,
+            "-h" | "--help" => {
+                print!("{HELP}");
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("clui {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument `{other}` (try --help)")),
+        }
+    }
+    Ok(cli)
+}
+
+// Resolve the theme list and starting theme from CLI flags; errors are fatal,
+// except a missing themes file at the *default* path, which is simply optional.
+fn setup_themes(cli: &Cli) -> Result<(Vec<Theme>, usize), String> {
+    let mut themes = builtin_themes();
+    let path = cli.themes_file.clone().unwrap_or_else(default_themes_path);
+    if path.exists() {
+        load_custom_themes(&path, &mut themes)?;
+    } else if cli.themes_file.is_some() {
+        return Err(format!("themes file not found: {}", path.display()));
+    }
+    let idx = match &cli.theme {
+        Some(name) => themes
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                let names: Vec<&str> = themes.iter().map(|t| t.name.as_str()).collect();
+                format!("unknown theme `{name}` (available: {})", names.join(", "))
+            })?,
+        None => 0,
+    };
+    Ok((themes, idx))
+}
+
 fn main() -> io::Result<()> {
+    let result = parse_cli().and_then(|cli| setup_themes(&cli).map(|t| (cli, t)));
+    let (cli, (themes, theme_idx)) = match result {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("clui: {e}");
+            std::process::exit(2);
+        }
+    };
+    if cli.list_themes {
+        for t in &themes {
+            println!("{}", t.name);
+        }
+        return Ok(());
+    }
+
     let (tx_msg, rx_msg) = mpsc::channel::<Msg>();
     let (tx_cmd, rx_cmd) = mpsc::channel::<()>();
     thread::spawn(move || {
@@ -874,6 +1157,8 @@ fn main() -> io::Result<()> {
         codex: None,
         codex_error: None,
         last_updated: None,
+        themes,
+        theme_idx,
     };
 
     let result = loop {
@@ -912,6 +1197,14 @@ fn main() -> io::Result<()> {
                     KeyCode::Char('r') => {
                         let _ = terminal.clear();
                         let _ = tx_cmd.send(());
+                    }
+                    KeyCode::Char('t') => {
+                        app.cycle_theme(1);
+                        let _ = terminal.clear();
+                    }
+                    KeyCode::Char('T') => {
+                        app.cycle_theme(-1);
+                        let _ = terminal.clear();
                     }
                     _ => {}
                 },

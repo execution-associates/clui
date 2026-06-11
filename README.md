@@ -55,19 +55,6 @@ Same as [CodexBar](https://github.com/steipete/CodexBar)'s OAuth fetcher:
    (5h), larger is **Weekly** — and shows the plan from `plan_type`
    (`pro` → "Pro 20x", `pro_lite` → "Pro 5x", else title-cased).
 
-## Rendering parity with fulcrum
-
-- Radial gauge starting at 12 o'clock sweeping clockwise (fulcrum: Recharts
-  RadialBarChart, 90° → -270°), drawn with braille canvas points; dim
-  background ring behind the colored sweep.
-- Percentage centered in the ring, color-coded by usage: **< 70%** teal,
-  **70–89%** muted gray, **≥ 90%** red.
-- Subtitles use fulcrum's exact formats: `Resets in 2h 30m`,
-  `Resets Tomorrow 14:30` / `Wed 14:30` / `Dec 24 14:30`, and
-  `N% through week` for the 7-day card.
-- Auto-refreshes every 60s. On HTTP 429 it backs off exponentially (up to
-  15 min), honoring `Retry-After`; manual refresh (`r`) is rate-limited too
-  and never bypasses a backoff.
 
 ## Usage
 
@@ -75,4 +62,41 @@ Same as [CodexBar](https://github.com/steipete/CodexBar)'s OAuth fetcher:
 cargo run --release
 ```
 
-Keys: `q`/`Esc` quit, `r` refresh now.
+```
+clui [OPTIONS]
+
+  -t, --theme <NAME>        Color theme to start with (default: default)
+      --themes-file <PATH>  Custom themes JSON (default: ~/.config/clui/themes.json)
+      --list-themes         Print available themes and exit
+```
+
+Keys: `q`/`Esc` quit, `r` refresh now, `t`/`T` next/previous theme.
+
+## Themes
+
+Built-in themes: `default`, `dracula`, `gruvbox`, `nord`, `solarized`, `mono`.
+Pick one at startup with `--theme nord` and cycle at runtime with `t` (the
+footer shows the active theme).
+
+Custom themes live in `~/.config/clui/themes.json` (or wherever
+`--themes-file` points): a JSON object mapping theme names to color
+overrides. Unset fields inherit from `base` (default: `default`), and a
+custom theme named after a built-in replaces it. Colors are ratatui color
+names (`"cyan"`, `"darkgray"`), hex (`"#ff5555"`), or 256-color indexes
+(`237`).
+
+```json
+{
+  "neon": {
+    "base": "mono",
+    "gauge_low": "#39ff14",
+    "gauge_mid": "#ffe600",
+    "gauge_high": "#ff2052",
+    "accent": 213
+  }
+}
+```
+
+Fields: `gauge_low` (< 70% used), `gauge_mid` (70–89%), `gauge_high` (≥ 90%),
+`ring_bg` (unfilled ring), `accent` (key hints), `dim` (secondary text),
+`error`, `border`.
