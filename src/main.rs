@@ -29,7 +29,7 @@ use ratatui::{
 const BASE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 const MANUAL_SPACING: Duration = Duration::from_secs(5);
-const USER_AGENT: &str = "clui/0.1.0";
+const USER_AGENT: &str = concat!("clui/", env!("CARGO_PKG_VERSION"));
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const CODEX_REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
