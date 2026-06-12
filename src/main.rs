@@ -785,7 +785,11 @@ fn render_card(frame: &mut Frame, area: Rect, card: &Card, theme: &Theme) {
     }
 
     // Square-ish gauge on the left (2 cols ≈ 1 row in terminal cells), text on the right.
+    // Pin the rect to that 2:1 ratio — Braille dots are 2x4 per cell, so 2:1 in cells
+    // is square in dot space — and center it vertically so narrow terminals (tall
+    // cards) get a circle instead of a stretched ellipse.
     let gauge_w = (inner.height * 2).clamp(8, inner.width / 2);
+    let gauge_h = (gauge_w / 2).max(4).min(inner.height);
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -795,9 +799,15 @@ fn render_card(frame: &mut Frame, area: Rect, card: &Card, theme: &Theme) {
         ])
         .split(inner);
 
+    let gauge_area = Rect {
+        x: chunks[0].x,
+        y: inner.y + (inner.height - gauge_h) / 2,
+        width: chunks[0].width,
+        height: gauge_h,
+    };
     render_gauge(
         frame,
-        chunks[0],
+        gauge_area,
         card.percent,
         theme.gauge_color(card.percent),
         theme.ring_bg,
@@ -920,14 +930,35 @@ fn render_app(frame: &mut Frame, app: &App) {
         theme,
     );
 
-    let constraints: Vec<Constraint> = rows
+    // Card height is capped by what the gauge can use: gauge width maxes out at
+    // half the card's inner width, so rows taller than that are dead space.
+    // Shrink evenly instead when the terminal is too short for the cap.
+    let card_inner_w = (outer[0].width / 2).saturating_sub(2);
+    let ideal_card_h = (card_inner_w / 4 + 2).max(8);
+    let fixed_h: u16 = rows
+        .iter()
+        .map(|r| match r {
+            Row::Title(_) => 1,
+            Row::Cards(_) => 0,
+            Row::Notice(..) => 3,
+        })
+        .sum();
+    let card_rows = rows.iter().filter(|r| matches!(r, Row::Cards(_))).count() as u16;
+    let card_h = if card_rows > 0 {
+        ideal_card_h.min(outer[0].height.saturating_sub(fixed_h) / card_rows)
+    } else {
+        0
+    };
+
+    let mut constraints: Vec<Constraint> = rows
         .iter()
         .map(|r| match r {
             Row::Title(_) => Constraint::Length(1),
-            Row::Cards(_) => Constraint::Min(8),
+            Row::Cards(_) => Constraint::Length(card_h),
             Row::Notice(..) => Constraint::Length(3),
         })
         .collect();
+    constraints.push(Constraint::Min(0)); // leftover space falls below the cards
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints(constraints)
