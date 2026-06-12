@@ -115,7 +115,6 @@ struct ClaudeUsage {
     five_hour: Option<UsageBlock>,
     seven_day: Option<UsageBlock>,
     seven_day_opus: Option<UsageBlock>,
-    seven_day_sonnet: Option<UsageBlock>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -238,7 +237,6 @@ fn fetch_claude() -> Result<ClaudeUsage, FetchFailure> {
         five_hour: parse_claude_block(json.get("five_hour")),
         seven_day: parse_claude_block(json.get("seven_day")),
         seven_day_opus: parse_claude_block(json.get("seven_day_opus")),
-        seven_day_sonnet: parse_claude_block(json.get("seven_day_sonnet")),
     })
 }
 
@@ -506,7 +504,6 @@ fn claude_to_json(u: &ClaudeUsage) -> serde_json::Value {
         ("five_hour", &u.five_hour),
         ("seven_day", &u.seven_day),
         ("seven_day_opus", &u.seven_day_opus),
-        ("seven_day_sonnet", &u.seven_day_sonnet),
     ] {
         if let Some(b) = block {
             o.insert(key.into(), block_to_json(b));
@@ -520,7 +517,6 @@ fn claude_from_json(v: &serde_json::Value) -> ClaudeUsage {
         five_hour: block_from_json(v.get("five_hour")),
         seven_day: block_from_json(v.get("seven_day")),
         seven_day_opus: block_from_json(v.get("seven_day_opus")),
-        seven_day_sonnet: block_from_json(v.get("seven_day_sonnet")),
     }
 }
 
@@ -686,16 +682,6 @@ fn build_claude_cards(data: &ClaudeUsage) -> Vec<Card> {
     if let Some(b) = &data.seven_day_opus {
         cards.push(Card {
             label: "Opus Weekly",
-            subtitle: b
-                .resets_at
-                .map(|r| format!("Resets {}", format_reset_date(r)))
-                .unwrap_or_default(),
-            percent: b.percent_used,
-        });
-    }
-    if let Some(b) = &data.seven_day_sonnet {
-        cards.push(Card {
-            label: "Sonnet Weekly",
             subtitle: b
                 .resets_at
                 .map(|r| format!("Resets {}", format_reset_date(r)))
