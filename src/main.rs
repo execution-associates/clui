@@ -83,6 +83,17 @@ fn builtin_themes() -> Vec<Theme> {
             border: Color::DarkGray,
         },
         Theme {
+            name: "light".into(),
+            gauge_low: rgb(0x0e7490),
+            gauge_mid: rgb(0xb45309),
+            gauge_high: rgb(0xb91c1c),
+            ring_bg: rgb(0xd4d4d4),
+            accent: rgb(0x0e7490),
+            dim: rgb(0x52525b),
+            error: rgb(0xb91c1c),
+            border: rgb(0x9ca3af),
+        },
+        Theme {
             name: "dracula".into(),
             gauge_low: rgb(0x50fa7b),
             gauge_mid: rgb(0xf1fa8c),
@@ -1185,7 +1196,8 @@ USAGE
   clui [OPTIONS]
 
 OPTIONS
-  -t, --theme <NAME>        Color theme to start with (default: default)
+  -t, --theme <NAME>        Color theme to start with (default: auto —
+                            `default` or `light` per terminal background)
       --themes-file <PATH>  Custom themes JSON (default: ~/.config/clui/themes.json)
       --list-themes         Print available themes and exit
   -h, --help                Show this help
@@ -1246,7 +1258,9 @@ fn parse_cli() -> Result<Cli, String> {
 
 // Resolve the theme list and starting theme from CLI flags; errors are fatal,
 // except a missing themes file at the *default* path, which is simply optional.
-fn setup_themes(cli: &Cli) -> Result<(Vec<Theme>, usize), String> {
+// Without --theme the index is None; the caller picks one after detecting the
+// terminal background (deferred so --list-themes never queries the tty).
+fn setup_themes(cli: &Cli) -> Result<(Vec<Theme>, Option<usize>), String> {
     let mut themes = builtin_themes();
     let path = cli.themes_file.clone().unwrap_or_else(default_themes_path);
     if path.exists() {
@@ -1255,16 +1269,29 @@ fn setup_themes(cli: &Cli) -> Result<(Vec<Theme>, usize), String> {
         return Err(format!("themes file not found: {}", path.display()));
     }
     let idx = match &cli.theme {
-        Some(name) => themes
-            .iter()
-            .position(|t| t.name.eq_ignore_ascii_case(name))
-            .ok_or_else(|| {
-                let names: Vec<&str> = themes.iter().map(|t| t.name.as_str()).collect();
-                format!("unknown theme `{name}` (available: {})", names.join(", "))
-            })?,
-        None => 0,
+        Some(name) => Some(
+            themes
+                .iter()
+                .position(|t| t.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| {
+                    let names: Vec<&str> = themes.iter().map(|t| t.name.as_str()).collect();
+                    format!("unknown theme `{name}` (available: {})", names.join(", "))
+                })?,
+        ),
+        None => None,
     };
     Ok((themes, idx))
+}
+
+// Dark-background palettes are unreadable on light terminals, so the default
+// theme follows the detected background (OSC query with env fallbacks, done by
+// terminal-colorsaurus). Detection failure means unknown — keep the dark default.
+fn default_theme_idx(themes: &[Theme]) -> usize {
+    use terminal_colorsaurus::{theme_mode, QueryOptions, ThemeMode};
+    match theme_mode(QueryOptions::default()) {
+        Ok(ThemeMode::Light) => themes.iter().position(|t| t.name == "light").unwrap_or(0),
+        _ => 0,
+    }
 }
 
 fn main() -> io::Result<()> {
@@ -1282,6 +1309,7 @@ fn main() -> io::Result<()> {
         }
         return Ok(());
     }
+    let theme_idx = theme_idx.unwrap_or_else(|| default_theme_idx(&themes));
 
     // Seed the UI from the disk cache so a fresh launch paints immediately
     // and doesn't spend a request while the cached data is still fresh.
