@@ -1,6 +1,6 @@
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -44,11 +44,10 @@ const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const CODEX_REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
-// ---------- themes ----------
+// ---------- theme ----------
 
 #[derive(Clone)]
 struct Theme {
-    name: String,
     gauge_low: Color,  // < 70% used
     gauge_mid: Color,  // 70–89%
     gauge_high: Color, // >= 90%
@@ -76,13 +75,12 @@ fn rgb(hex: u32) -> Color {
     Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-// The default theme adapts to the terminal background: ANSI/dark-gray colors
-// on dark terminals, fixed darker RGB on light ones (named ANSI colors can't
-// be trusted to stay legible across light palettes).
+// The theme adapts to the terminal background: ANSI/dark-gray colors on dark
+// terminals, fixed darker RGB on light ones (named ANSI colors can't be
+// trusted to stay legible across light palettes).
 fn default_theme(light_bg: bool) -> Theme {
     if light_bg {
         Theme {
-            name: "default".into(),
             gauge_low: rgb(0x0e7490),
             gauge_mid: rgb(0xb45309),
             gauge_high: rgb(0xb91c1c),
@@ -94,7 +92,6 @@ fn default_theme(light_bg: bool) -> Theme {
         }
     } else {
         Theme {
-            name: "default".into(),
             gauge_low: Color::Cyan,
             gauge_mid: Color::Gray,
             gauge_high: Color::Red,
@@ -105,130 +102,6 @@ fn default_theme(light_bg: bool) -> Theme {
             border: Color::DarkGray,
         }
     }
-}
-
-fn builtin_themes(light_bg: bool) -> Vec<Theme> {
-    vec![
-        default_theme(light_bg),
-        Theme {
-            name: "dracula".into(),
-            gauge_low: rgb(0x50fa7b),
-            gauge_mid: rgb(0xf1fa8c),
-            gauge_high: rgb(0xff5555),
-            ring_bg: rgb(0x44475a),
-            accent: rgb(0xbd93f9),
-            dim: rgb(0x6272a4),
-            error: rgb(0xff5555),
-            border: rgb(0x6272a4),
-        },
-        Theme {
-            name: "gruvbox".into(),
-            gauge_low: rgb(0xb8bb26),
-            gauge_mid: rgb(0xfabd2f),
-            gauge_high: rgb(0xfb4934),
-            ring_bg: rgb(0x3c3836),
-            accent: rgb(0x83a598),
-            dim: rgb(0x928374),
-            error: rgb(0xfb4934),
-            border: rgb(0x665c54),
-        },
-        Theme {
-            name: "nord".into(),
-            gauge_low: rgb(0x88c0d0),
-            gauge_mid: rgb(0xebcb8b),
-            gauge_high: rgb(0xbf616a),
-            ring_bg: rgb(0x3b4252),
-            accent: rgb(0x81a1c1),
-            dim: rgb(0x4c566a),
-            error: rgb(0xbf616a),
-            border: rgb(0x4c566a),
-        },
-        Theme {
-            name: "solarized".into(),
-            gauge_low: rgb(0x2aa198),
-            gauge_mid: rgb(0xb58900),
-            gauge_high: rgb(0xdc322f),
-            ring_bg: rgb(0x073642),
-            accent: rgb(0x268bd2),
-            dim: rgb(0x586e75),
-            error: rgb(0xdc322f),
-            border: rgb(0x586e75),
-        },
-        Theme {
-            name: "mono".into(),
-            gauge_low: Color::Gray,
-            gauge_mid: Color::White,
-            gauge_high: Color::White,
-            ring_bg: Color::Indexed(236),
-            accent: Color::White,
-            dim: Color::DarkGray,
-            error: Color::White,
-            border: Color::DarkGray,
-        },
-    ]
-}
-
-// Colors accept ratatui names ("cyan"), hex ("#ff5555"), or 256-color indexes (237).
-fn parse_color(v: &serde_json::Value) -> Option<Color> {
-    if let Some(n) = v.as_u64() {
-        return u8::try_from(n).ok().map(Color::Indexed);
-    }
-    v.as_str()?.trim().parse::<Color>().ok()
-}
-
-// Custom themes: a JSON object mapping theme name → color overrides, e.g.
-//   { "neon": { "base": "mono", "gauge_low": "#39ff14", "accent": 213 } }
-// Unset fields inherit from `base` (default: "default"); a custom theme with
-// the same name as a built-in replaces it. Returns whether the file redefined
-// "default" — if so, background auto-adaptation leaves it alone.
-fn load_custom_themes(path: &Path, themes: &mut Vec<Theme>) -> Result<bool, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let json: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
-    let map = json
-        .as_object()
-        .ok_or_else(|| format!("{}: top level must be an object", path.display()))?;
-    for (name, spec) in map {
-        let spec = spec
-            .as_object()
-            .ok_or_else(|| format!("theme `{name}` must be an object"))?;
-        let base_name = spec
-            .get("base")
-            .and_then(|v| v.as_str())
-            .unwrap_or("default");
-        let base = themes
-            .iter()
-            .find(|t| t.name == base_name)
-            .ok_or_else(|| format!("theme `{name}`: unknown base `{base_name}`"))?
-            .clone();
-        let field = |key: &str, fallback: Color| match spec.get(key) {
-            None => Ok(fallback),
-            Some(v) => parse_color(v)
-                .ok_or_else(|| format!("theme `{name}`: invalid color for `{key}`: {v}")),
-        };
-        let theme = Theme {
-            name: name.clone(),
-            gauge_low: field("gauge_low", base.gauge_low)?,
-            gauge_mid: field("gauge_mid", base.gauge_mid)?,
-            gauge_high: field("gauge_high", base.gauge_high)?,
-            ring_bg: field("ring_bg", base.ring_bg)?,
-            accent: field("accent", base.accent)?,
-            dim: field("dim", base.dim)?,
-            error: field("error", base.error)?,
-            border: field("border", base.border)?,
-        };
-        match themes.iter_mut().find(|t| t.name == *name) {
-            Some(existing) => *existing = theme,
-            None => themes.push(theme),
-        }
-    }
-    Ok(map.contains_key("default"))
-}
-
-fn default_themes_path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_default()
-        .join("clui/themes.json")
 }
 
 #[derive(Clone, Debug)]
@@ -1013,28 +886,12 @@ struct App {
     codex: Option<CodexUsage>,
     codex_error: Option<PollError>,
     last_updated: Option<DateTime<Local>>,
-    themes: Vec<Theme>,
-    theme_idx: usize,
-    // Background adaptation state: the detected background and whether the
-    // default theme should keep following it (terminal answered the startup
-    // query and no custom themes file redefined "default").
+    theme: Theme,
     light_bg: bool,
-    adapt_default: bool,
-}
-
-impl App {
-    fn theme(&self) -> &Theme {
-        &self.themes[self.theme_idx]
-    }
-
-    fn cycle_theme(&mut self, step: isize) {
-        let len = self.themes.len() as isize;
-        self.theme_idx = (self.theme_idx as isize + step).rem_euclid(len) as usize;
-    }
 }
 
 fn render_app(frame: &mut Frame, app: &App) {
-    let theme = app.theme();
+    let theme = &app.theme;
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(0), Constraint::Length(1)])
@@ -1116,9 +973,7 @@ fn render_app(frame: &mut Frame, app: &App) {
         Span::styled(" q ", Style::default().fg(theme.accent)),
         Span::styled("quit  ", Style::default().fg(theme.dim)),
         Span::styled("r ", Style::default().fg(theme.accent)),
-        Span::styled("refresh  ", Style::default().fg(theme.dim)),
-        Span::styled("t ", Style::default().fg(theme.accent)),
-        Span::styled(format!("theme: {}", theme.name), Style::default().fg(theme.dim)),
+        Span::styled("refresh", Style::default().fg(theme.dim)),
     ];
     if let Some(t) = app.last_updated {
         // Cached results can predate today; include the date when they do.
@@ -1219,90 +1074,29 @@ USAGE
   clui [OPTIONS]
 
 OPTIONS
-  -t, --theme <NAME>        Color theme to start with (default: default,
-                            which adapts to the terminal background)
-      --themes-file <PATH>  Custom themes JSON (default: ~/.config/clui/themes.json)
-      --list-themes         Print available themes and exit
-  -h, --help                Show this help
-  -V, --version             Show version
+  -h, --help     Show this help
+  -V, --version  Show version
 
 KEYS
-  q/Esc quit · r refresh · t/T next/previous theme
+  q/Esc quit · r refresh
 
-CUSTOM THEMES
-  The themes file maps theme names to color overrides. Colors are ratatui
-  color names (\"cyan\", \"darkgray\"), hex (\"#ff5555\"), or 256-color indexes
-  (237). Unset fields inherit from `base` (default: \"default\"). Fields:
-  gauge_low, gauge_mid, gauge_high, ring_bg, accent, dim, error, border.
-
-    { \"neon\": { \"base\": \"mono\", \"gauge_low\": \"#39ff14\", \"accent\": 213 } }
+The color palette adapts to the terminal background, queried at startup and
+every couple of seconds while running, so live dark/light toggles follow.
 ";
 
-struct Cli {
-    theme: Option<String>,
-    themes_file: Option<PathBuf>,
-    list_themes: bool,
-}
-
-fn parse_cli() -> Result<Cli, String> {
-    let mut cli = Cli {
-        theme: None,
-        themes_file: None,
-        list_themes: false,
-    };
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        let (flag, inline) = match arg.split_once('=') {
-            Some((f, v)) => (f.to_string(), Some(v.to_string())),
-            None => (arg, None),
-        };
-        let mut value = |inline: Option<String>| {
-            inline
-                .or_else(|| args.next())
-                .ok_or_else(|| format!("{flag} requires a value"))
-        };
-        match flag.as_str() {
-            "-t" | "--theme" => cli.theme = Some(value(inline)?),
-            "--themes-file" => cli.themes_file = Some(PathBuf::from(value(inline)?)),
-            "--list-themes" => cli.list_themes = true,
-            "-h" | "--help" => {
-                print!("{HELP}");
-                std::process::exit(0);
-            }
-            "-V" | "--version" => {
-                println!("clui {}", env!("CARGO_PKG_VERSION"));
-                std::process::exit(0);
-            }
-            other => return Err(format!("unknown argument `{other}` (try --help)")),
+fn parse_cli() -> Result<(), String> {
+    match std::env::args().nth(1).as_deref() {
+        Some("-h" | "--help") => {
+            print!("{HELP}");
+            std::process::exit(0);
         }
+        Some("-V" | "--version") => {
+            println!("clui {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
+        Some(other) => Err(format!("unknown argument `{other}` (try --help)")),
+        None => Ok(()),
     }
-    Ok(cli)
-}
-
-// Resolve the theme list and starting theme from CLI flags; errors are fatal,
-// except a missing themes file at the *default* path, which is simply optional.
-// The bool reports whether "default" may auto-adapt to the background (i.e.
-// the themes file didn't redefine it).
-fn setup_themes(cli: &Cli, light_bg: bool) -> Result<(Vec<Theme>, usize, bool), String> {
-    let mut themes = builtin_themes(light_bg);
-    let mut default_overridden = false;
-    let path = cli.themes_file.clone().unwrap_or_else(default_themes_path);
-    if path.exists() {
-        default_overridden = load_custom_themes(&path, &mut themes)?;
-    } else if cli.themes_file.is_some() {
-        return Err(format!("themes file not found: {}", path.display()));
-    }
-    let idx = match &cli.theme {
-        Some(name) => themes
-            .iter()
-            .position(|t| t.name.eq_ignore_ascii_case(name))
-            .ok_or_else(|| {
-                let names: Vec<&str> = themes.iter().map(|t| t.name.as_str()).collect();
-                format!("unknown theme `{name}` (available: {})", names.join(", "))
-            })?,
-        None => 0,
-    };
-    Ok((themes, idx, !default_overridden))
 }
 
 // Asks the terminal for its background (OSC 10/11 with env fallbacks, via
@@ -1321,33 +1115,11 @@ fn query_background(timeout: Duration) -> Option<bool> {
 }
 
 fn main() -> io::Result<()> {
-    let cli = match parse_cli() {
-        Ok(cli) => cli,
-        Err(e) => {
-            eprintln!("clui: {e}");
-            std::process::exit(2);
-        }
-    };
-    // The background query talks to the tty; skip it for plain CLI output.
-    let bg = if cli.list_themes {
-        None
-    } else {
-        query_background(Duration::from_secs(1))
-    };
-    let light_bg = bg == Some(true);
-    let (themes, theme_idx, default_adapts) = match setup_themes(&cli, light_bg) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("clui: {e}");
-            std::process::exit(2);
-        }
-    };
-    if cli.list_themes {
-        for t in &themes {
-            println!("{}", t.name);
-        }
-        return Ok(());
+    if let Err(e) = parse_cli() {
+        eprintln!("clui: {e}");
+        std::process::exit(2);
     }
+    let light_bg = query_background(Duration::from_secs(1)) == Some(true);
 
     // Seed the UI from the disk cache so a fresh launch paints immediately
     // and doesn't spend a request while the cached data is still fresh.
@@ -1414,11 +1186,8 @@ fn main() -> io::Result<()> {
         codex: codex_seed,
         codex_error: None,
         last_updated: cached_at.map(|t| t.with_timezone(&Local)),
-        themes,
-        theme_idx,
+        theme: default_theme(light_bg),
         light_bg,
-        // Only keep re-querying terminals that answered the startup query.
-        adapt_default: default_adapts && bg.is_some(),
     };
 
     let mut next_bg_check = Instant::now() + BG_CHECK_INTERVAL;
@@ -1444,15 +1213,18 @@ fn main() -> io::Result<()> {
 
         // Follow live dark/light toggles. Queries run here, between event
         // polls on this same thread, so the OSC reply can't be eaten by
-        // crossterm's event reader.
-        if app.adapt_default && Instant::now() >= next_bg_check {
+        // crossterm's event reader. Checks continue even when the startup
+        // query went unanswered: under tmux the answer appears only once
+        // tmux learns the client's colors, which can be well after we start
+        // (lasso prewarms tmux sessions before any client attaches). Failed
+        // checks are cheap — terminals answer DA1 promptly even when they
+        // ignore color queries.
+        if Instant::now() >= next_bg_check {
             next_bg_check = Instant::now() + BG_CHECK_INTERVAL;
             if let Some(light) = query_background(BG_CHECK_TIMEOUT) {
                 if light != app.light_bg {
                     app.light_bg = light;
-                    if let Some(t) = app.themes.iter_mut().find(|t| t.name == "default") {
-                        *t = default_theme(light);
-                    }
+                    app.theme = default_theme(light);
                     let _ = terminal.clear();
                 }
             }
@@ -1474,14 +1246,6 @@ fn main() -> io::Result<()> {
                     KeyCode::Char('r') => {
                         let _ = terminal.clear();
                         let _ = tx_cmd.send(());
-                    }
-                    KeyCode::Char('t') => {
-                        app.cycle_theme(1);
-                        let _ = terminal.clear();
-                    }
-                    KeyCode::Char('T') => {
-                        app.cycle_theme(-1);
-                        let _ = terminal.clear();
                     }
                     _ => {}
                 },
