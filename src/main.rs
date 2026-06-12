@@ -32,6 +32,13 @@ const MANUAL_SPACING: Duration = Duration::from_secs(5);
 // Cached results older than this aren't shown at startup (a passed reset
 // would make them actively wrong, not just stale).
 const CACHE_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+// How often a running session re-asks the terminal for its background, so the
+// default theme follows live dark/light toggles (lasso, for one, repaints the
+// xterm.js palette in place without any signal to the running process).
+const BG_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+// Runtime re-checks ride the UI thread, so they get a short leash; a miss just
+// means the theme updates on a later check.
+const BG_CHECK_TIMEOUT: Duration = Duration::from_millis(400);
 const USER_AGENT: &str = concat!("clui/", env!("CARGO_PKG_VERSION"));
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const CODEX_REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
@@ -69,8 +76,23 @@ fn rgb(hex: u32) -> Color {
     Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-fn builtin_themes() -> Vec<Theme> {
-    vec![
+// The default theme adapts to the terminal background: ANSI/dark-gray colors
+// on dark terminals, fixed darker RGB on light ones (named ANSI colors can't
+// be trusted to stay legible across light palettes).
+fn default_theme(light_bg: bool) -> Theme {
+    if light_bg {
+        Theme {
+            name: "default".into(),
+            gauge_low: rgb(0x0e7490),
+            gauge_mid: rgb(0xb45309),
+            gauge_high: rgb(0xb91c1c),
+            ring_bg: rgb(0xd4d4d4),
+            accent: rgb(0x0e7490),
+            dim: rgb(0x52525b),
+            error: rgb(0xb91c1c),
+            border: rgb(0x9ca3af),
+        }
+    } else {
         Theme {
             name: "default".into(),
             gauge_low: Color::Cyan,
@@ -81,7 +103,13 @@ fn builtin_themes() -> Vec<Theme> {
             dim: Color::DarkGray,
             error: Color::Red,
             border: Color::DarkGray,
-        },
+        }
+    }
+}
+
+fn builtin_themes(light_bg: bool) -> Vec<Theme> {
+    vec![
+        default_theme(light_bg),
         Theme {
             name: "dracula".into(),
             gauge_low: rgb(0x50fa7b),
@@ -151,8 +179,9 @@ fn parse_color(v: &serde_json::Value) -> Option<Color> {
 // Custom themes: a JSON object mapping theme name → color overrides, e.g.
 //   { "neon": { "base": "mono", "gauge_low": "#39ff14", "accent": 213 } }
 // Unset fields inherit from `base` (default: "default"); a custom theme with
-// the same name as a built-in replaces it.
-fn load_custom_themes(path: &Path, themes: &mut Vec<Theme>) -> Result<(), String> {
+// the same name as a built-in replaces it. Returns whether the file redefined
+// "default" — if so, background auto-adaptation leaves it alone.
+fn load_custom_themes(path: &Path, themes: &mut Vec<Theme>) -> Result<bool, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let json: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -193,7 +222,7 @@ fn load_custom_themes(path: &Path, themes: &mut Vec<Theme>) -> Result<(), String
             None => themes.push(theme),
         }
     }
-    Ok(())
+    Ok(map.contains_key("default"))
 }
 
 fn default_themes_path() -> PathBuf {
@@ -986,6 +1015,11 @@ struct App {
     last_updated: Option<DateTime<Local>>,
     themes: Vec<Theme>,
     theme_idx: usize,
+    // Background adaptation state: the detected background and whether the
+    // default theme should keep following it (terminal answered the startup
+    // query and no custom themes file redefined "default").
+    light_bg: bool,
+    adapt_default: bool,
 }
 
 impl App {
@@ -1185,7 +1219,8 @@ USAGE
   clui [OPTIONS]
 
 OPTIONS
-  -t, --theme <NAME>        Color theme to start with (default: default)
+  -t, --theme <NAME>        Color theme to start with (default: default,
+                            which adapts to the terminal background)
       --themes-file <PATH>  Custom themes JSON (default: ~/.config/clui/themes.json)
       --list-themes         Print available themes and exit
   -h, --help                Show this help
@@ -1246,11 +1281,14 @@ fn parse_cli() -> Result<Cli, String> {
 
 // Resolve the theme list and starting theme from CLI flags; errors are fatal,
 // except a missing themes file at the *default* path, which is simply optional.
-fn setup_themes(cli: &Cli) -> Result<(Vec<Theme>, usize), String> {
-    let mut themes = builtin_themes();
+// The bool reports whether "default" may auto-adapt to the background (i.e.
+// the themes file didn't redefine it).
+fn setup_themes(cli: &Cli, light_bg: bool) -> Result<(Vec<Theme>, usize, bool), String> {
+    let mut themes = builtin_themes(light_bg);
+    let mut default_overridden = false;
     let path = cli.themes_file.clone().unwrap_or_else(default_themes_path);
     if path.exists() {
-        load_custom_themes(&path, &mut themes)?;
+        default_overridden = load_custom_themes(&path, &mut themes)?;
     } else if cli.themes_file.is_some() {
         return Err(format!("themes file not found: {}", path.display()));
     }
@@ -1264,12 +1302,40 @@ fn setup_themes(cli: &Cli) -> Result<(Vec<Theme>, usize), String> {
             })?,
         None => 0,
     };
-    Ok((themes, idx))
+    Ok((themes, idx, !default_overridden))
+}
+
+// Asks the terminal for its background (OSC 10/11 with env fallbacks, via
+// terminal-colorsaurus): Some(true) = light, Some(false) = dark, None = no
+// answer. Terminals without color queries fail fast (DA1 fallback), so the
+// timeout is only hit when nothing responds at all.
+fn query_background(timeout: Duration) -> Option<bool> {
+    use terminal_colorsaurus::{theme_mode, QueryOptions, ThemeMode};
+    let mut opts = QueryOptions::default();
+    opts.timeout = timeout;
+    match theme_mode(opts) {
+        Ok(ThemeMode::Light) => Some(true),
+        Ok(ThemeMode::Dark) => Some(false),
+        Err(_) => None,
+    }
 }
 
 fn main() -> io::Result<()> {
-    let result = parse_cli().and_then(|cli| setup_themes(&cli).map(|t| (cli, t)));
-    let (cli, (themes, theme_idx)) = match result {
+    let cli = match parse_cli() {
+        Ok(cli) => cli,
+        Err(e) => {
+            eprintln!("clui: {e}");
+            std::process::exit(2);
+        }
+    };
+    // The background query talks to the tty; skip it for plain CLI output.
+    let bg = if cli.list_themes {
+        None
+    } else {
+        query_background(Duration::from_secs(1))
+    };
+    let light_bg = bg == Some(true);
+    let (themes, theme_idx, default_adapts) = match setup_themes(&cli, light_bg) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("clui: {e}");
@@ -1350,8 +1416,12 @@ fn main() -> io::Result<()> {
         last_updated: cached_at.map(|t| t.with_timezone(&Local)),
         themes,
         theme_idx,
+        light_bg,
+        // Only keep re-querying terminals that answered the startup query.
+        adapt_default: default_adapts && bg.is_some(),
     };
 
+    let mut next_bg_check = Instant::now() + BG_CHECK_INTERVAL;
     let result = loop {
         let mut fresh_data = false;
         while let Ok(msg) = rx_msg.try_recv() {
@@ -1369,6 +1439,22 @@ fn main() -> io::Result<()> {
                     app.last_updated = Some(Local::now());
                 }
                 Msg::Codex(Err(e)) => app.codex_error = Some(e),
+            }
+        }
+
+        // Follow live dark/light toggles. Queries run here, between event
+        // polls on this same thread, so the OSC reply can't be eaten by
+        // crossterm's event reader.
+        if app.adapt_default && Instant::now() >= next_bg_check {
+            next_bg_check = Instant::now() + BG_CHECK_INTERVAL;
+            if let Some(light) = query_background(BG_CHECK_TIMEOUT) {
+                if light != app.light_bg {
+                    app.light_bg = light;
+                    if let Some(t) = app.themes.iter_mut().find(|t| t.name == "default") {
+                        *t = default_theme(light);
+                    }
+                    let _ = terminal.clear();
+                }
             }
         }
 

@@ -1,6 +1,6 @@
 [package]
 name = "clui"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "TUI for Claude Code and Codex usage limits"
 license = "MIT"
@@ -15,6 +15,7 @@ serde_json = "1"
 ureq = { version = "2", features = ["json"] }
 chrono = "0.4"
 dirs = "5"
+terminal-colorsaurus = "1.0.3"
 
 [profile.release]
 strip = true
