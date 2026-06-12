@@ -44,17 +44,20 @@ clui
 ```
 clui [OPTIONS]
 
-  -t, --theme <NAME>        Color theme to start with (default: auto —
-                            `default` or `light` per terminal background)
+  -t, --theme <NAME>        Color theme to start with (default: default,
+                            which adapts to the terminal background)
       --themes-file <PATH>  Custom themes JSON (default: ~/.config/clui/themes.json)
       --list-themes         Print available themes and exit
 ```
 
 Keys: `q`/`Esc` quit, `r` refresh now, `t`/`T` next/previous theme.
 
-On startup clui detects whether the terminal background is dark or light and
-starts with the matching built-in theme (`default` or `light`); `--theme`
-overrides the detection.
+The `default` theme adapts to the terminal background: clui asks the terminal
+for its background color (OSC 11) at startup and every couple of seconds
+while running, so toggling the terminal between dark and light mode — as
+lasso does by repainting the xterm.js palette in place — is picked up live.
+Terminals that don't answer the query get the dark palette. Redefining
+`default` in the themes file turns the adaptation off.
 
 Successful fetches are cached in `~/.cache/clui/cache.json`, so a fresh
 launch paints immediately and quick restarts don't spend extra API requests
