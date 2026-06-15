@@ -59,7 +59,8 @@ struct Theme {
 }
 
 impl Theme {
-    // Gauge thresholds: <70% teal, 70-89% muted, >=90% destructive.
+    // Gauge thresholds (Nothing data-status): <70% monochrome (in range),
+    // 70-89% warning amber, >=90% accent red.
     fn gauge_color(&self, pct: f64) -> Color {
         if pct >= 90.0 {
             self.gauge_high
@@ -75,31 +76,35 @@ fn rgb(hex: u32) -> Color {
     Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-// The theme adapts to the terminal background: ANSI/dark-gray colors on dark
-// terminals, fixed darker RGB on light ones (named ANSI colors can't be
-// trusted to stay legible across light palettes).
+// Nothing design system: monochrome canvas, color only as data status. The
+// gauge value reads as *brightness* (white on dark / black on light) while in
+// range, shifting to amber then red as it fills — color encodes the value, not
+// decoration. Fixed RGB throughout (named ANSI colors can't be trusted to stay
+// legible across terminal palettes). Mirrors lasso's --h-* light/dark seam.
 fn default_theme(light_bg: bool) -> Theme {
     if light_bg {
+        // "Printed technical manual" — black ink on warm off-white paper.
         Theme {
-            gauge_low: rgb(0x0e7490),
-            gauge_mid: rgb(0xb45309),
-            gauge_high: rgb(0xb91c1c),
-            ring_bg: rgb(0xd4d4d4),
-            accent: rgb(0x0e7490),
-            dim: rgb(0x52525b),
-            error: rgb(0xb91c1c),
-            border: rgb(0x9ca3af),
+            gauge_low: rgb(0x1a1a1a),  // in range → black ink (text-primary)
+            gauge_mid: rgb(0x9a7b1f),  // 70-89% → warning amber (darkened)
+            gauge_high: rgb(0xc0141b), // >=90% → Nothing red (darkened)
+            ring_bg: rgb(0xcccccc),    // unfilled ring → light seam
+            accent: rgb(0x1a1a1a),     // monochrome active signal (black)
+            dim: rgb(0x666666),        // text-secondary
+            error: rgb(0xc0141b),      // Nothing red
+            border: rgb(0xc4c4c4),     // card outline (flat, no shadow)
         }
     } else {
+        // "Instrument panel in a dark room" — white data glowing on OLED black.
         Theme {
-            gauge_low: Color::Cyan,
-            gauge_mid: Color::Gray,
-            gauge_high: Color::Red,
-            ring_bg: Color::Indexed(237),
-            accent: Color::Cyan,
-            dim: Color::DarkGray,
-            error: Color::Red,
-            border: Color::DarkGray,
+            gauge_low: rgb(0xededed),  // in range → text-display white
+            gauge_mid: rgb(0xd4a843),  // 70-89% → warning amber
+            gauge_high: rgb(0xd71921), // >=90% → Nothing red
+            ring_bg: rgb(0x2a2a2a),    // unfilled ring → subtle seam
+            accent: rgb(0xf0f0f0),     // monochrome active signal (white)
+            dim: rgb(0x8a8a8a),        // text-secondary
+            error: rgb(0xd71921),      // Nothing red
+            border: rgb(0x333333),     // card outline (flat, no shadow)
         }
     }
 }
