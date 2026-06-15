@@ -1121,8 +1121,9 @@ KEYS
 
 The color palette adapts to the terminal background, queried at startup and
 every couple of seconds while running, so live dark/light toggles follow.
-Terminals that drop the background query (some web/embedded terminals) leave
-it stuck on dark — use `t` or `--theme light` to pin the palette by hand.
+Inside lasso the theme is read from its settings file (lasso answers no color
+query). Other terminals that drop the query leave it stuck on dark — use `t`
+or `--theme light` to pin the palette by hand.
 ";
 
 // Returns the forced theme: None = follow the terminal, Some(true) = light,
@@ -1159,11 +1160,42 @@ fn parse_cli() -> Result<Option<bool>, String> {
     Ok(theme_override)
 }
 
-// Asks the terminal for its background (OSC 10/11 with env fallbacks, via
-// terminal-colorsaurus): Some(true) = light, Some(false) = dark, None = no
+// Reads lasso's persisted theme from ~/.lasso/settings.json (the `theme.resolved`
+// field, "light" or "dark"). lasso runs its terminals through ttyd + tmux and
+// answers no OSC 10/11 color query, so this file — which lasso maintains for
+// exactly this purpose ("external tools … read the live light/dark state") — is
+// the only reliable signal there. Re-read each check so live theme toggles
+// follow. Some(true) = light, Some(false) = dark, None = not in lasso / no read.
+fn lasso_background() -> Option<bool> {
+    // Only consult the file when we're actually inside lasso.
+    std::env::var_os("LASSO_TAB_ID")?;
+    let dir = std::env::var_os("LASSO_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".lasso")))?;
+    let raw = std::fs::read_to_string(dir.join("settings.json")).ok()?;
+    parse_lasso_resolved(&raw)
+}
+
+// Pulls light/dark from lasso's settings.json body: { "theme": { "resolved":
+// "light"|"dark", … }, … }. Some(true) = light, Some(false) = dark.
+fn parse_lasso_resolved(raw: &str) -> Option<bool> {
+    let json = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    match json.get("theme")?.get("resolved")?.as_str()? {
+        "light" => Some(true),
+        "dark" => Some(false),
+        _ => None,
+    }
+}
+
+// Best-effort terminal background: lasso's persisted theme wins when present,
+// otherwise ask the terminal directly (OSC 10/11 with env fallbacks, via
+// terminal-colorsaurus). Some(true) = light, Some(false) = dark, None = no
 // answer. Terminals without color queries fail fast (DA1 fallback), so the
 // timeout is only hit when nothing responds at all.
 fn query_background(timeout: Duration) -> Option<bool> {
+    if let Some(light) = lasso_background() {
+        return Some(light);
+    }
     use terminal_colorsaurus::{theme_mode, QueryOptions, ThemeMode};
     let mut opts = QueryOptions::default();
     opts.timeout = timeout;
@@ -1344,4 +1376,51 @@ fn main() -> io::Result<()> {
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lasso_resolved_maps_light_and_dark() {
+        let light = r#"{"theme":{"mode":"system","resolved":"light","palette":"onyx"}}"#;
+        let dark = r#"{"theme":{"mode":"system","resolved":"dark","palette":"onyx"}}"#;
+        assert_eq!(parse_lasso_resolved(light), Some(true));
+        assert_eq!(parse_lasso_resolved(dark), Some(false));
+    }
+
+    #[test]
+    fn lasso_resolved_handles_missing_or_bad() {
+        assert_eq!(parse_lasso_resolved("not json"), None);
+        assert_eq!(parse_lasso_resolved("{}"), None);
+        assert_eq!(parse_lasso_resolved(r#"{"theme":{}}"#), None);
+        assert_eq!(parse_lasso_resolved(r#"{"theme":{"resolved":"sepia"}}"#), None);
+    }
+
+    // Exercises the whole file path: env gating, LASSO_DIR resolution, read,
+    // parse. Uses LASSO_* env vars no other test touches.
+    #[test]
+    fn lasso_background_reads_settings_file() {
+        let dir = std::env::temp_dir().join(format!("clui-lasso-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"theme":{"mode":"light","resolved":"light","palette":"onyx"}}"#,
+        )
+        .unwrap();
+        std::env::set_var("LASSO_DIR", &dir);
+
+        // Outside lasso (no tab id) we must not read the file at all.
+        std::env::remove_var("LASSO_TAB_ID");
+        assert_eq!(lasso_background(), None);
+
+        // Inside lasso the resolved theme comes through.
+        std::env::set_var("LASSO_TAB_ID", "test-tab");
+        assert_eq!(lasso_background(), Some(true));
+
+        std::env::remove_var("LASSO_TAB_ID");
+        std::env::remove_var("LASSO_DIR");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
