@@ -889,6 +889,10 @@ struct App {
     last_updated: Option<DateTime<Local>>,
     theme: Theme,
     light_bg: bool,
+    // When set, the user has pinned the theme with `t` (or `--theme`), so
+    // background auto-detection stops overriding their choice. None = follow
+    // the terminal; Some(true) = forced light; Some(false) = forced dark.
+    theme_override: Option<bool>,
 }
 
 fn render_app(frame: &mut Frame, app: &App) {
@@ -995,7 +999,19 @@ fn render_app(frame: &mut Frame, app: &App) {
         Span::styled(" q ", Style::default().fg(theme.accent)),
         Span::styled("quit  ", Style::default().fg(theme.dim)),
         Span::styled("r ", Style::default().fg(theme.accent)),
-        Span::styled("refresh", Style::default().fg(theme.dim)),
+        Span::styled("refresh  ", Style::default().fg(theme.dim)),
+        Span::styled("t ", Style::default().fg(theme.accent)),
+        Span::styled(
+            format!(
+                "theme:{}",
+                match app.theme_override {
+                    None => "auto",
+                    Some(true) => "light",
+                    Some(false) => "dark",
+                }
+            ),
+            Style::default().fg(theme.dim),
+        ),
     ];
     if let Some(t) = app.last_updated {
         // Cached results can predate today; include the date when they do.
@@ -1096,29 +1112,51 @@ USAGE
   clui [OPTIONS]
 
 OPTIONS
-  -h, --help     Show this help
-  -V, --version  Show version
+  -h, --help            Show this help
+  -V, --version         Show version
+      --theme <MODE>    Force the palette: auto (default), light, or dark
 
 KEYS
-  q/Esc quit · r refresh
+  q/Esc quit · r refresh · t cycle theme (auto → light → dark)
 
 The color palette adapts to the terminal background, queried at startup and
 every couple of seconds while running, so live dark/light toggles follow.
+Terminals that drop the background query (some web/embedded terminals) leave
+it stuck on dark — use `t` or `--theme light` to pin the palette by hand.
 ";
 
-fn parse_cli() -> Result<(), String> {
-    match std::env::args().nth(1).as_deref() {
-        Some("-h" | "--help") => {
-            print!("{HELP}");
-            std::process::exit(0);
+// Returns the forced theme: None = follow the terminal, Some(true) = light,
+// Some(false) = dark.
+fn parse_cli() -> Result<Option<bool>, String> {
+    let mut args = std::env::args().skip(1);
+    let mut theme_override: Option<bool> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("clui {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "--theme" => {
+                let val = args
+                    .next()
+                    .ok_or("`--theme` needs a value (auto|light|dark)")?;
+                theme_override = match val.as_str() {
+                    "auto" => None,
+                    "light" => Some(true),
+                    "dark" => Some(false),
+                    other => {
+                        return Err(format!("invalid --theme `{other}` (auto|light|dark)"))
+                    }
+                };
+            }
+            other => return Err(format!("unknown argument `{other}` (try --help)")),
         }
-        Some("-V" | "--version") => {
-            println!("clui {}", env!("CARGO_PKG_VERSION"));
-            std::process::exit(0);
-        }
-        Some(other) => Err(format!("unknown argument `{other}` (try --help)")),
-        None => Ok(()),
     }
+    Ok(theme_override)
 }
 
 // Asks the terminal for its background (OSC 10/11 with env fallbacks, via
@@ -1137,11 +1175,15 @@ fn query_background(timeout: Duration) -> Option<bool> {
 }
 
 fn main() -> io::Result<()> {
-    if let Err(e) = parse_cli() {
-        eprintln!("clui: {e}");
-        std::process::exit(2);
-    }
-    let light_bg = query_background(Duration::from_secs(1)) == Some(true);
+    let theme_override = match parse_cli() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("clui: {e}");
+            std::process::exit(2);
+        }
+    };
+    // A forced theme wins; otherwise fall back to the terminal's background.
+    let light_bg = theme_override.unwrap_or(query_background(Duration::from_secs(1)) == Some(true));
 
     // Seed the UI from the disk cache so a fresh launch paints immediately
     // and doesn't spend a request while the cached data is still fresh.
@@ -1210,6 +1252,7 @@ fn main() -> io::Result<()> {
         last_updated: cached_at.map(|t| t.with_timezone(&Local)),
         theme: default_theme(light_bg),
         light_bg,
+        theme_override,
     };
 
     let mut next_bg_check = Instant::now() + BG_CHECK_INTERVAL;
@@ -1241,7 +1284,7 @@ fn main() -> io::Result<()> {
         // (lasso prewarms tmux sessions before any client attaches). Failed
         // checks are cheap — terminals answer DA1 promptly even when they
         // ignore color queries.
-        if Instant::now() >= next_bg_check {
+        if app.theme_override.is_none() && Instant::now() >= next_bg_check {
             next_bg_check = Instant::now() + BG_CHECK_INTERVAL;
             if let Some(light) = query_background(BG_CHECK_TIMEOUT) {
                 if light != app.light_bg {
@@ -1268,6 +1311,24 @@ fn main() -> io::Result<()> {
                     KeyCode::Char('r') => {
                         let _ = terminal.clear();
                         let _ = tx_cmd.send(());
+                    }
+                    // Cycle auto → light → dark → auto. Pinning a theme stops
+                    // background detection from fighting the user's choice (it
+                    // resumes on the way back to auto).
+                    KeyCode::Char('t') => {
+                        app.theme_override = match app.theme_override {
+                            None => Some(true),
+                            Some(true) => Some(false),
+                            Some(false) => None,
+                        };
+                        // Re-detect right away when returning to auto.
+                        let light = app.theme_override.unwrap_or_else(|| {
+                            next_bg_check = Instant::now();
+                            app.light_bg
+                        });
+                        app.light_bg = light;
+                        app.theme = default_theme(light);
+                        let _ = terminal.clear();
                     }
                     _ => {}
                 },
