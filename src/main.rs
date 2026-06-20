@@ -46,7 +46,7 @@ const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
 // ---------- theme ----------
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Theme {
     gauge_low: Color,  // < 70% used
     gauge_mid: Color,  // 70–89%
@@ -106,6 +106,431 @@ fn default_theme(light_bg: bool) -> Theme {
             error: rgb(0xd71921),      // Nothing red
             border: rgb(0x333333),     // card outline (flat, no shadow)
         }
+    }
+}
+
+// ---------- theme mode ----------
+
+// The user-selectable theme states cycled by `t` (and set by `--theme`).
+// Auto/Light/Dark are the "system" palette — clui's own light/dark design,
+// following the terminal/lasso background as it always has. Herdr instead
+// matches the active herdr theme, read from herdr's config file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeMode {
+    Auto,
+    Light,
+    Dark,
+    Herdr,
+}
+
+impl ThemeMode {
+    // `t` cycles auto → light → dark → herdr → auto.
+    fn next(self) -> ThemeMode {
+        match self {
+            ThemeMode::Auto => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::Herdr,
+            ThemeMode::Herdr => ThemeMode::Auto,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ThemeMode::Auto => "auto",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+            ThemeMode::Herdr => "herdr",
+        }
+    }
+
+    // Auto and Herdr both track the terminal background — Auto for clui's
+    // light/dark design, Herdr for herdr themes configured with auto_switch —
+    // so background detection keeps running in both. Light/Dark are pinned.
+    fn follows_background(self) -> bool {
+        matches!(self, ThemeMode::Auto | ThemeMode::Herdr)
+    }
+}
+
+// Resolve the palette for the current mode. `light_bg` is the last detected
+// terminal background (true = light); it drives Auto and herdr's auto_switch.
+fn compute_theme(mode: ThemeMode, light_bg: bool) -> Theme {
+    match mode {
+        ThemeMode::Auto => default_theme(light_bg),
+        ThemeMode::Light => default_theme(true),
+        ThemeMode::Dark => default_theme(false),
+        // Fall back to the system palette when herdr has no readable config.
+        ThemeMode::Herdr => read_herdr_theme(light_bg).unwrap_or_else(|| default_theme(light_bg)),
+    }
+}
+
+// ---------- herdr theme ----------
+
+// The subset of herdr's Palette tokens clui actually paints, ported verbatim
+// from herdr (src/app/state.rs). Stored as ratatui colors so themes built on
+// named/reset ANSI colors (herdr's "terminal" theme) carry through unchanged.
+struct HerdrColors {
+    accent: Color,
+    surface0: Color,
+    surface1: Color,
+    overlay0: Color,
+    text: Color,
+    yellow: Color,
+    red: Color,
+}
+
+// Map herdr's palette onto clui's Theme. clui keeps its own design intent —
+// the gauge value reads as brightness (herdr `text`) while in range, then
+// escalates to `yellow` and `red` — but every color now comes from the active
+// herdr theme rather than clui's built-in light/dark scheme.
+fn herdr_to_theme(c: HerdrColors) -> Theme {
+    Theme {
+        gauge_low: c.text,
+        gauge_mid: c.yellow,
+        gauge_high: c.red,
+        ring_bg: c.surface0,
+        accent: c.accent,
+        dim: c.overlay0,
+        error: c.red,
+        border: c.surface1,
+    }
+}
+
+// Resolve a herdr theme name to its palette, mirroring herdr's name
+// normalization and aliases (Palette::from_name). Returns None for unknown
+// names so the caller can fall back to catppuccin, exactly as herdr does.
+fn herdr_palette_from_name(name: &str) -> Option<HerdrColors> {
+    let c = |accent, surface0, surface1, overlay0, text, yellow, red| HerdrColors {
+        accent,
+        surface0,
+        surface1,
+        overlay0,
+        text,
+        yellow,
+        red,
+    };
+    use Color::Rgb;
+    Some(match name.to_lowercase().replace([' ', '_'], "-").as_str() {
+        "catppuccin" | "catppuccin-mocha" => c(
+            Rgb(137, 180, 250),
+            Rgb(49, 50, 68),
+            Rgb(69, 71, 90),
+            Rgb(108, 112, 134),
+            Rgb(205, 214, 244),
+            Rgb(249, 226, 175),
+            Rgb(243, 139, 168),
+        ),
+        "catppuccin-latte" | "latte" | "light" => c(
+            Rgb(30, 102, 245),
+            Rgb(204, 208, 218),
+            Rgb(188, 192, 204),
+            Rgb(156, 160, 176),
+            Rgb(76, 79, 105),
+            Rgb(223, 142, 29),
+            Rgb(210, 15, 57),
+        ),
+        "terminal" => c(
+            Color::Blue,
+            Color::Reset,
+            Color::DarkGray,
+            Color::Gray,
+            Color::Reset,
+            Color::Yellow,
+            Color::LightRed,
+        ),
+        "tokyo-night" | "tokyonight" => c(
+            Rgb(122, 162, 247),
+            Rgb(36, 40, 59),
+            Rgb(65, 72, 104),
+            Rgb(86, 95, 137),
+            Rgb(192, 202, 245),
+            Rgb(224, 175, 104),
+            Rgb(247, 118, 142),
+        ),
+        "tokyo-night-day" | "tokyo-day" | "tokyonight-day" => c(
+            Rgb(46, 125, 233),
+            Rgb(196, 200, 218),
+            Rgb(168, 174, 203),
+            Rgb(137, 144, 179),
+            Rgb(55, 96, 191),
+            Rgb(140, 108, 62),
+            Rgb(245, 42, 101),
+        ),
+        "dracula" => c(
+            Rgb(189, 147, 249),
+            Rgb(68, 71, 90),
+            Rgb(98, 114, 164),
+            Rgb(98, 114, 164),
+            Rgb(248, 248, 242),
+            Rgb(241, 250, 140),
+            Rgb(255, 85, 85),
+        ),
+        "nord" => c(
+            Rgb(136, 192, 208),
+            Rgb(59, 66, 82),
+            Rgb(67, 76, 94),
+            Rgb(76, 86, 106),
+            Rgb(236, 239, 244),
+            Rgb(235, 203, 139),
+            Rgb(191, 97, 106),
+        ),
+        "gruvbox" | "gruvbox-dark" => c(
+            Rgb(215, 153, 33),
+            Rgb(60, 56, 54),
+            Rgb(80, 73, 69),
+            Rgb(146, 131, 116),
+            Rgb(235, 219, 178),
+            Rgb(250, 189, 47),
+            Rgb(251, 73, 52),
+        ),
+        "gruvbox-light" => c(
+            Rgb(7, 102, 120),
+            Rgb(235, 219, 178),
+            Rgb(213, 196, 161),
+            Rgb(146, 131, 116),
+            Rgb(60, 56, 54),
+            Rgb(181, 118, 20),
+            Rgb(157, 0, 6),
+        ),
+        "one-dark" | "onedark" => c(
+            Rgb(97, 175, 239),
+            Rgb(44, 49, 58),
+            Rgb(62, 68, 81),
+            Rgb(92, 99, 112),
+            Rgb(171, 178, 191),
+            Rgb(229, 192, 123),
+            Rgb(224, 108, 117),
+        ),
+        "one-light" | "onelight" => c(
+            Rgb(64, 120, 242),
+            Rgb(240, 240, 241),
+            Rgb(229, 229, 230),
+            Rgb(160, 161, 167),
+            Rgb(56, 58, 66),
+            Rgb(193, 132, 1),
+            Rgb(228, 86, 73),
+        ),
+        "solarized" | "solarized-dark" => c(
+            Rgb(38, 139, 210),
+            Rgb(7, 54, 66),
+            Rgb(88, 110, 117),
+            Rgb(88, 110, 117),
+            Rgb(147, 161, 161),
+            Rgb(181, 137, 0),
+            Rgb(220, 50, 47),
+        ),
+        "solarized-light" => c(
+            Rgb(38, 139, 210),
+            Rgb(238, 232, 213),
+            Rgb(147, 161, 161),
+            Rgb(147, 161, 161),
+            Rgb(101, 123, 131),
+            Rgb(181, 137, 0),
+            Rgb(220, 50, 47),
+        ),
+        "kanagawa" => c(
+            Rgb(126, 156, 216),
+            Rgb(42, 42, 55),
+            Rgb(54, 54, 70),
+            Rgb(114, 113, 105),
+            Rgb(220, 215, 186),
+            Rgb(192, 163, 110),
+            Rgb(195, 64, 67),
+        ),
+        "kanagawa-lotus" | "lotus" => c(
+            Rgb(77, 105, 155),
+            Rgb(220, 213, 172),
+            Rgb(201, 203, 209),
+            Rgb(160, 156, 172),
+            Rgb(84, 84, 100),
+            Rgb(119, 113, 63),
+            Rgb(200, 64, 83),
+        ),
+        "rose-pine" | "rosepine" => c(
+            Rgb(196, 167, 231),
+            Rgb(31, 29, 46),
+            Rgb(38, 35, 58),
+            Rgb(110, 106, 134),
+            Rgb(224, 222, 244),
+            Rgb(246, 193, 119),
+            Rgb(235, 111, 146),
+        ),
+        "rose-pine-dawn" | "rosepine-dawn" | "dawn" => c(
+            Rgb(144, 122, 169),
+            Rgb(242, 233, 225),
+            Rgb(255, 250, 243),
+            Rgb(152, 147, 165),
+            Rgb(70, 66, 97),
+            Rgb(234, 157, 52),
+            Rgb(180, 99, 122),
+        ),
+        "vesper" => c(
+            Rgb(255, 199, 153),
+            Rgb(35, 35, 35),
+            Rgb(40, 40, 40),
+            Rgb(92, 92, 92),
+            Rgb(255, 255, 255),
+            Rgb(255, 199, 153),
+            Rgb(255, 128, 128),
+        ),
+        _ => return None,
+    })
+}
+
+// herdr's auto_switch picks a dark/light variant of the configured theme when
+// dark_name/light_name aren't set explicitly. Mirrors herdr's
+// sibling_theme_names: returns (dark, light).
+fn herdr_sibling_names(name: &str) -> (String, String) {
+    let (dark, light) = match name.to_lowercase().replace([' ', '_'], "-").as_str() {
+        "catppuccin" | "catppuccin-mocha" | "catppuccin-latte" | "latte" | "light" => {
+            ("catppuccin", "catppuccin-latte")
+        }
+        "tokyo-night" | "tokyonight" | "tokyo-night-day" | "tokyo-day" | "tokyonight-day" => {
+            ("tokyo-night", "tokyo-night-day")
+        }
+        "gruvbox" | "gruvbox-dark" | "gruvbox-light" => ("gruvbox", "gruvbox-light"),
+        "one-dark" | "onedark" | "one-light" | "onelight" => ("one-dark", "one-light"),
+        "solarized" | "solarized-dark" | "solarized-light" => ("solarized", "solarized-light"),
+        "kanagawa" | "kanagawa-lotus" | "lotus" => ("kanagawa", "kanagawa-lotus"),
+        "rose-pine" | "rosepine" | "rose-pine-dawn" | "rosepine-dawn" | "dawn" => {
+            ("rose-pine", "rose-pine-dawn")
+        }
+        _ => return (name.to_string(), name.to_string()),
+    };
+    (dark.to_string(), light.to_string())
+}
+
+// herdr's config lives at $HERDR_CONFIG_PATH, else $XDG_CONFIG_HOME/herdr/
+// config.toml (~/.config/herdr/config.toml). dirs::config_dir() honors XDG.
+fn herdr_config_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("HERDR_CONFIG_PATH") {
+        return Some(PathBuf::from(path));
+    }
+    dirs::config_dir().map(|d| d.join("herdr").join("config.toml"))
+}
+
+// Read the active herdr theme from its config.toml and map it onto clui's
+// palette. `light_bg` drives herdr's auto_switch (true = light). Returns None
+// when herdr has no readable config file, so herdr mode falls back to the
+// system palette. Re-read on each check so live config edits follow.
+fn read_herdr_theme(light_bg: bool) -> Option<Theme> {
+    let raw = std::fs::read_to_string(herdr_config_path()?).ok()?;
+    Some(herdr_theme_from_config(&raw, light_bg))
+}
+
+// Resolve herdr's `[theme]` table to a clui Theme, mirroring herdr's
+// resolve_effective_theme: auto_switch picks the light/dark variant (falling
+// back to the configured theme's sibling), otherwise the named theme wins;
+// unknown names fall back to catppuccin; [theme.custom] overrides apply on top.
+fn herdr_theme_from_config(raw: &str, light_bg: bool) -> Theme {
+    let value = raw.parse::<toml::Value>().ok();
+    let theme = value.as_ref().and_then(|v| v.get("theme"));
+    let field = |key: &str| theme.and_then(|t| t.get(key)).and_then(|v| v.as_str());
+    let auto_switch = theme
+        .and_then(|t| t.get("auto_switch"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let manual = field("name").unwrap_or("catppuccin");
+
+    let name = if auto_switch {
+        let (dark, light) = herdr_sibling_names(manual);
+        if light_bg {
+            field("light_name").map(str::to_string).unwrap_or(light)
+        } else {
+            field("dark_name").map(str::to_string).unwrap_or(dark)
+        }
+    } else {
+        manual.to_string()
+    };
+
+    let mut colors = herdr_palette_from_name(&name)
+        .or_else(|| herdr_palette_from_name("catppuccin"))
+        .expect("catppuccin is a known herdr theme");
+
+    if let Some(custom) = theme.and_then(|t| t.get("custom")) {
+        let over = |key: &str| custom.get(key).and_then(|v| v.as_str()).map(parse_herdr_color);
+        if let Some(v) = over("accent") {
+            colors.accent = v;
+        }
+        if let Some(v) = over("surface0") {
+            colors.surface0 = v;
+        }
+        if let Some(v) = over("surface1") {
+            colors.surface1 = v;
+        }
+        if let Some(v) = over("overlay0") {
+            colors.overlay0 = v;
+        }
+        if let Some(v) = over("text") {
+            colors.text = v;
+        }
+        if let Some(v) = over("yellow") {
+            colors.yellow = v;
+        }
+        if let Some(v) = over("red") {
+            colors.red = v;
+        }
+    }
+
+    herdr_to_theme(colors)
+}
+
+// Parse a color string the way herdr does: hex (#rrggbb, #rgb), rgb(r,g,b),
+// named colors, and reset aliases. Unknown strings default to cyan, matching
+// herdr's parse_color fallback.
+fn parse_herdr_color(s: &str) -> Color {
+    let s = s.trim().to_lowercase();
+    if matches!(s.as_str(), "reset" | "default" | "none" | "transparent") {
+        return Color::Reset;
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 6 {
+            if let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&hex[0..2], 16),
+                u8::from_str_radix(&hex[2..4], 16),
+                u8::from_str_radix(&hex[4..6], 16),
+            ) {
+                return Color::Rgb(r, g, b);
+            }
+        } else if hex.len() == 3 {
+            let d: Vec<u8> = hex
+                .chars()
+                .filter_map(|c| u8::from_str_radix(&c.to_string(), 16).ok())
+                .collect();
+            if d.len() == 3 {
+                return Color::Rgb(d[0] * 17, d[1] * 17, d[2] * 17);
+            }
+        }
+    }
+    if let Some(inner) = s.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split(',').collect();
+        if parts.len() == 3 {
+            if let (Ok(r), Ok(g), Ok(b)) = (
+                parts[0].trim().parse::<u8>(),
+                parts[1].trim().parse::<u8>(),
+                parts[2].trim().parse::<u8>(),
+            ) {
+                return Color::Rgb(r, g, b);
+            }
+        }
+    }
+    match s.as_str() {
+        "black" => Color::Black,
+        "red" => Color::Red,
+        "green" => Color::Green,
+        "yellow" => Color::Yellow,
+        "blue" => Color::Blue,
+        "magenta" | "purple" => Color::Magenta,
+        "cyan" => Color::Cyan,
+        "white" => Color::White,
+        "gray" | "grey" => Color::Gray,
+        "darkgray" | "darkgrey" => Color::DarkGray,
+        "lightred" => Color::LightRed,
+        "lightgreen" => Color::LightGreen,
+        "lightyellow" => Color::LightYellow,
+        "lightblue" => Color::LightBlue,
+        "lightmagenta" => Color::LightMagenta,
+        "lightcyan" => Color::LightCyan,
+        _ => Color::Cyan,
     }
 }
 
@@ -888,11 +1313,11 @@ struct App {
     codex_error: Option<PollError>,
     last_updated: Option<DateTime<Local>>,
     theme: Theme,
+    // Last detected terminal background (true = light). Drives Auto and herdr
+    // auto_switch; held even while a light/dark mode is pinned.
     light_bg: bool,
-    // When set, the user has pinned the theme with `t` (or `--theme`), so
-    // background auto-detection stops overriding their choice. None = follow
-    // the terminal; Some(true) = forced light; Some(false) = forced dark.
-    theme_override: Option<bool>,
+    // The selected theme mode, cycled with `t` (or set by `--theme`).
+    mode: ThemeMode,
 }
 
 fn render_app(frame: &mut Frame, app: &App) {
@@ -1002,14 +1427,7 @@ fn render_app(frame: &mut Frame, app: &App) {
         Span::styled("refresh  ", Style::default().fg(theme.dim)),
         Span::styled("t ", Style::default().fg(theme.accent)),
         Span::styled(
-            format!(
-                "theme:{}",
-                match app.theme_override {
-                    None => "auto",
-                    Some(true) => "light",
-                    Some(false) => "dark",
-                }
-            ),
+            format!("theme:{}", app.mode.label()),
             Style::default().fg(theme.dim),
         ),
     ];
@@ -1114,23 +1532,28 @@ USAGE
 OPTIONS
   -h, --help            Show this help
   -V, --version         Show version
-      --theme <MODE>    Force the palette: auto (default), light, or dark
+      --theme <MODE>    Force the palette: auto (default), light, dark, or herdr
 
 KEYS
-  q/Esc quit · r refresh · t cycle theme (auto → light → dark)
+  q/Esc quit · r refresh · t cycle theme (auto → light → dark → herdr)
 
-The color palette adapts to the terminal background, queried at startup and
-every couple of seconds while running, so live dark/light toggles follow.
-Inside lasso the theme is read from its settings file (lasso answers no color
+In the system modes (auto/light/dark) the palette is clui's own light/dark
+design. Auto adapts to the terminal background, queried at startup and every
+couple of seconds while running, so live dark/light toggles follow. Inside
+lasso the background is read from its settings file (lasso answers no color
 query). Other terminals that drop the query leave it stuck on dark — use `t`
 or `--theme light` to pin the palette by hand.
+
+The herdr mode instead matches your active herdr theme, read from herdr's
+config ($HERDR_CONFIG_PATH, else ~/.config/herdr/config.toml). It follows
+herdr's auto_switch and any [theme.custom] overrides, and falls back to the
+system palette when no herdr config is found.
 ";
 
-// Returns the forced theme: None = follow the terminal, Some(true) = light,
-// Some(false) = dark.
-fn parse_cli() -> Result<Option<bool>, String> {
+// Returns the selected theme mode (Auto unless --theme overrides it).
+fn parse_cli() -> Result<ThemeMode, String> {
     let mut args = std::env::args().skip(1);
-    let mut theme_override: Option<bool> = None;
+    let mut mode = ThemeMode::Auto;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -1144,20 +1567,21 @@ fn parse_cli() -> Result<Option<bool>, String> {
             "--theme" => {
                 let val = args
                     .next()
-                    .ok_or("`--theme` needs a value (auto|light|dark)")?;
-                theme_override = match val.as_str() {
-                    "auto" => None,
-                    "light" => Some(true),
-                    "dark" => Some(false),
+                    .ok_or("`--theme` needs a value (auto|light|dark|herdr)")?;
+                mode = match val.as_str() {
+                    "auto" => ThemeMode::Auto,
+                    "light" => ThemeMode::Light,
+                    "dark" => ThemeMode::Dark,
+                    "herdr" => ThemeMode::Herdr,
                     other => {
-                        return Err(format!("invalid --theme `{other}` (auto|light|dark)"))
+                        return Err(format!("invalid --theme `{other}` (auto|light|dark|herdr)"))
                     }
                 };
             }
             other => return Err(format!("unknown argument `{other}` (try --help)")),
         }
     }
-    Ok(theme_override)
+    Ok(mode)
 }
 
 // Reads lasso's persisted theme from ~/.lasso/settings.json (the `theme.resolved`
@@ -1207,15 +1631,20 @@ fn query_background(timeout: Duration) -> Option<bool> {
 }
 
 fn main() -> io::Result<()> {
-    let theme_override = match parse_cli() {
+    let mode = match parse_cli() {
         Ok(o) => o,
         Err(e) => {
             eprintln!("clui: {e}");
             std::process::exit(2);
         }
     };
-    // A forced theme wins; otherwise fall back to the terminal's background.
-    let light_bg = theme_override.unwrap_or(query_background(Duration::from_secs(1)) == Some(true));
+    // Pinned light/dark fixes the background; auto and herdr detect it (herdr's
+    // auto_switch needs it, and it seeds the value for a later switch to auto).
+    let light_bg = match mode {
+        ThemeMode::Light => true,
+        ThemeMode::Dark => false,
+        _ => query_background(Duration::from_secs(1)) == Some(true),
+    };
 
     // Seed the UI from the disk cache so a fresh launch paints immediately
     // and doesn't spend a request while the cached data is still fresh.
@@ -1282,9 +1711,9 @@ fn main() -> io::Result<()> {
         codex: codex_seed,
         codex_error: None,
         last_updated: cached_at.map(|t| t.with_timezone(&Local)),
-        theme: default_theme(light_bg),
+        theme: compute_theme(mode, light_bg),
         light_bg,
-        theme_override,
+        mode,
     };
 
     let mut next_bg_check = Instant::now() + BG_CHECK_INTERVAL;
@@ -1316,14 +1745,18 @@ fn main() -> io::Result<()> {
         // (lasso prewarms tmux sessions before any client attaches). Failed
         // checks are cheap — terminals answer DA1 promptly even when they
         // ignore color queries.
-        if app.theme_override.is_none() && Instant::now() >= next_bg_check {
+        if app.mode.follows_background() && Instant::now() >= next_bg_check {
             next_bg_check = Instant::now() + BG_CHECK_INTERVAL;
             if let Some(light) = query_background(BG_CHECK_TIMEOUT) {
-                if light != app.light_bg {
-                    app.light_bg = light;
-                    app.theme = default_theme(light);
-                    let _ = terminal.clear();
-                }
+                app.light_bg = light;
+            }
+            // Recompute every tick: catches background flips (auto) and live
+            // edits to herdr's config or its auto_switch (herdr). Only repaint
+            // when the resolved palette actually changes.
+            let theme = compute_theme(app.mode, app.light_bg);
+            if theme != app.theme {
+                app.theme = theme;
+                let _ = terminal.clear();
             }
         }
 
@@ -1344,22 +1777,17 @@ fn main() -> io::Result<()> {
                         let _ = terminal.clear();
                         let _ = tx_cmd.send(());
                     }
-                    // Cycle auto → light → dark → auto. Pinning a theme stops
-                    // background detection from fighting the user's choice (it
-                    // resumes on the way back to auto).
+                    // Cycle auto → light → dark → herdr → auto. The pinned
+                    // light/dark modes stop background detection from fighting
+                    // the user's choice; it resumes for auto and herdr.
                     KeyCode::Char('t') => {
-                        app.theme_override = match app.theme_override {
-                            None => Some(true),
-                            Some(true) => Some(false),
-                            Some(false) => None,
-                        };
-                        // Re-detect right away when returning to auto.
-                        let light = app.theme_override.unwrap_or_else(|| {
+                        app.mode = app.mode.next();
+                        // Re-detect/re-read right away when the new mode tracks
+                        // the background (returning to auto, or entering herdr).
+                        if app.mode.follows_background() {
                             next_bg_check = Instant::now();
-                            app.light_bg
-                        });
-                        app.light_bg = light;
-                        app.theme = default_theme(light);
+                        }
+                        app.theme = compute_theme(app.mode, app.light_bg);
                         let _ = terminal.clear();
                     }
                     _ => {}
@@ -1422,5 +1850,64 @@ mod tests {
         std::env::remove_var("LASSO_TAB_ID");
         std::env::remove_var("LASSO_DIR");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn herdr_theme_maps_named_palette() {
+        // dracula: text #f8f8f2 → gauge_low, red #ff5555 → gauge_high/error.
+        let theme = herdr_theme_from_config("[theme]\nname = \"dracula\"\n", false);
+        assert_eq!(theme.gauge_low, Color::Rgb(248, 248, 242));
+        assert_eq!(theme.gauge_high, Color::Rgb(255, 85, 85));
+        assert_eq!(theme.error, Color::Rgb(255, 85, 85));
+    }
+
+    #[test]
+    fn herdr_theme_auto_switch_picks_variant() {
+        // auto_switch with no explicit names → catppuccin (dark) / latte (light).
+        let toml = "[theme]\nname = \"catppuccin\"\nauto_switch = true\n";
+        assert_eq!(
+            herdr_theme_from_config(toml, false).gauge_low,
+            Color::Rgb(205, 214, 244) // catppuccin mocha text
+        );
+        assert_eq!(
+            herdr_theme_from_config(toml, true).gauge_low,
+            Color::Rgb(76, 79, 105) // catppuccin latte text
+        );
+    }
+
+    #[test]
+    fn herdr_theme_auto_switch_honors_explicit_names() {
+        let toml = "[theme]\nauto_switch = true\ndark_name = \"nord\"\nlight_name = \"gruvbox-light\"\n";
+        assert_eq!(
+            herdr_theme_from_config(toml, false).gauge_high,
+            Color::Rgb(191, 97, 106) // nord red
+        );
+        assert_eq!(
+            herdr_theme_from_config(toml, true).gauge_high,
+            Color::Rgb(157, 0, 6) // gruvbox-light red
+        );
+    }
+
+    #[test]
+    fn herdr_theme_applies_custom_overrides() {
+        let toml = "[theme]\nname = \"nord\"\n\n[theme.custom]\nred = \"#ff0000\"\naccent = \"rgb(1, 2, 3)\"\n";
+        let theme = herdr_theme_from_config(toml, false);
+        assert_eq!(theme.gauge_high, Color::Rgb(255, 0, 0));
+        assert_eq!(theme.error, Color::Rgb(255, 0, 0));
+        assert_eq!(theme.accent, Color::Rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn herdr_theme_falls_back_to_catppuccin() {
+        // Unknown name and an empty/missing table both resolve to catppuccin.
+        let catppuccin_text = Color::Rgb(205, 214, 244);
+        assert_eq!(
+            herdr_theme_from_config("[theme]\nname = \"bogus\"\n", false).gauge_low,
+            catppuccin_text
+        );
+        assert_eq!(
+            herdr_theme_from_config("", false).gauge_low,
+            catppuccin_text
+        );
     }
 }

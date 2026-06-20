@@ -1,6 +1,6 @@
 [package]
 name = "clui"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "TUI for Claude Code and Codex usage limits"
 license = "MIT"
@@ -12,6 +12,7 @@ categories = ["command-line-utilities"]
 ratatui = "0.29"
 crossterm = "0.28"
 serde_json = "1"
+toml = "0.8"
 ureq = { version = "2", features = ["json"] }
 chrono = "0.4"
 dirs = "5"
