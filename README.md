@@ -43,15 +43,8 @@ clui
 
 Keys: `q`/`Esc` quit, `r` refresh now.
 
-The color palette adapts to the terminal background: clui asks the terminal
-for its background color (OSC 11) at startup and every couple of seconds
-while running, so toggling the terminal between dark and light mode is
-picked up live. Terminals that don't answer the query get the dark palette.
-
-Note for tmux: tmux answers the query itself, with the colors it learned
-from the outer terminal when the client attached. If the outer terminal's
-theme changes later, tmux won't know about it unless the terminal (or the
-app embedding it) sends tmux an unsolicited OSC 11 color report.
+clui uses a single light palette — black ink on a warm off-white paper —
+designed for legibility against a light terminal background.
 
 Successful fetches are cached in `~/.cache/clui/cache.json`, so a fresh
 launch paints immediately and quick restarts don't spend extra API requests
