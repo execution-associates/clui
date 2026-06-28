@@ -772,7 +772,11 @@ fn render_card(frame: &mut Frame, area: Rect, card: &Card, theme: &Theme) {
     // Pin the rect to that 2:1 ratio — Braille dots are 2x4 per cell, so 2:1 in cells
     // is square in dot space — and center it vertically so narrow terminals (tall
     // cards) get a circle instead of a stretched ellipse.
-    let gauge_w = (inner.height * 2).clamp(8, inner.width / 2);
+    // Cap the lower bound by the upper bound: on very narrow cards `inner.width / 2`
+    // can fall below 8, and `clamp(8, <8)` panics (min > max). When that happens the
+    // width cap wins and the gauge just takes half the inner width.
+    let max_w = inner.width / 2;
+    let gauge_w = (inner.height * 2).clamp(8.min(max_w), max_w);
     let gauge_h = (gauge_w / 2).max(4).min(inner.height);
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
