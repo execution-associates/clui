@@ -1,8 +1,8 @@
 [package]
 name = "clui"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
-description = "TUI for Claude Code, Codex, and Kimi Code usage limits"
+description = "TUI for Claude Code, Kimi Code, and Codex usage limits"
 license = "MIT"
 repository = "https://github.com/52labs/clui"
 keywords = ["tui", "claude", "codex", "kimi", "usage"]
