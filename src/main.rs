@@ -101,7 +101,11 @@ struct UsageBlock {
 struct ClaudeUsage {
     five_hour: Option<UsageBlock>,
     seven_day: Option<UsageBlock>,
-    seven_day_opus: Option<UsageBlock>,
+    // The premium-model weekly limit (e.g. Fable). Anthropic retired the fixed
+    // `seven_day_opus` field for a `weekly_scoped` entry that names its model in
+    // scope, so the label travels with the block instead of being hard-coded.
+    weekly_scoped: Option<UsageBlock>,
+    weekly_scoped_label: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -216,6 +220,36 @@ fn parse_claude_block(value: Option<&serde_json::Value>) -> Option<UsageBlock> {
     })
 }
 
+// Pull the model-scoped weekly limit (e.g. Fable) out of the `limits` array,
+// returning its model display name alongside the block. Unlike the top-level
+// blocks this entry carries `percent` (an integer) rather than `utilization`.
+fn parse_claude_scoped_weekly(json: &serde_json::Value) -> Option<(String, UsageBlock)> {
+    let entry = json
+        .get("limits")?
+        .as_array()?
+        .iter()
+        .find(|l| l.get("kind").and_then(|k| k.as_str()) == Some("weekly_scoped"))?;
+    let percent_used = entry.get("percent")?.as_f64()?;
+    let resets_at = entry
+        .get("resets_at")
+        .and_then(|r| r.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    let model = entry
+        .pointer("/scope/model/display_name")
+        .and_then(|m| m.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Scoped")
+        .to_string();
+    Some((
+        model,
+        UsageBlock {
+            percent_used,
+            resets_at,
+        },
+    ))
+}
+
 fn fetch_claude() -> Result<ClaudeUsage, FetchFailure> {
     let token = read_claude_token().map_err(FetchFailure::other)?;
     let resp = ureq::get("https://api.anthropic.com/api/oauth/usage")
@@ -229,10 +263,15 @@ fn fetch_claude() -> Result<ClaudeUsage, FetchFailure> {
     let json: serde_json::Value = resp
         .into_json()
         .map_err(|e| FetchFailure::other(format!("Failed to load usage data: {e}")))?;
+    let (weekly_scoped_label, weekly_scoped) = match parse_claude_scoped_weekly(&json) {
+        Some((label, block)) => (Some(label), Some(block)),
+        None => (None, None),
+    };
     Ok(ClaudeUsage {
         five_hour: parse_claude_block(json.get("five_hour")),
         seven_day: parse_claude_block(json.get("seven_day")),
-        seven_day_opus: parse_claude_block(json.get("seven_day_opus")),
+        weekly_scoped,
+        weekly_scoped_label,
     })
 }
 
@@ -706,11 +745,14 @@ fn claude_to_json(u: &ClaudeUsage) -> serde_json::Value {
     for (key, block) in [
         ("five_hour", &u.five_hour),
         ("seven_day", &u.seven_day),
-        ("seven_day_opus", &u.seven_day_opus),
+        ("weekly_scoped", &u.weekly_scoped),
     ] {
         if let Some(b) = block {
             o.insert(key.into(), block_to_json(b));
         }
+    }
+    if let Some(l) = &u.weekly_scoped_label {
+        o.insert("weekly_scoped_label".into(), l.clone().into());
     }
     serde_json::Value::Object(o)
 }
@@ -719,7 +761,11 @@ fn claude_from_json(v: &serde_json::Value) -> ClaudeUsage {
     ClaudeUsage {
         five_hour: block_from_json(v.get("five_hour")),
         seven_day: block_from_json(v.get("seven_day")),
-        seven_day_opus: block_from_json(v.get("seven_day_opus")),
+        weekly_scoped: block_from_json(v.get("weekly_scoped")),
+        weekly_scoped_label: v
+            .get("weekly_scoped_label")
+            .and_then(|l| l.as_str())
+            .map(str::to_string),
     }
 }
 
@@ -911,9 +957,13 @@ fn build_claude_cards(data: &ClaudeUsage) -> Vec<Card> {
             percent: b.percent_used,
         });
     }
-    if let Some(b) = &data.seven_day_opus {
+    if let Some(b) = &data.weekly_scoped {
         cards.push(Card {
-            label: "Opus Weekly".into(),
+            label: data
+                .weekly_scoped_label
+                .clone()
+                .map(|m| format!("{m} Weekly"))
+                .unwrap_or_else(|| "Scoped Weekly".into()),
             subtitle: b
                 .resets_at
                 .map(|r| format!("Resets {}", format_reset_date(r)))
@@ -1608,5 +1658,46 @@ mod tests {
     fn kimi_window_label_picks_hours_for_whole_hours() {
         assert_eq!(kimi_window_label(300), "5h Limit");
         assert_eq!(kimi_window_label(45), "45m Limit");
+    }
+
+    #[test]
+    fn claude_scoped_weekly_reads_model_and_percent() {
+        let json = serde_json::json!({
+            "limits": [
+                { "kind": "session", "percent": 20 },
+                { "kind": "weekly_all", "percent": 14 },
+                {
+                    "kind": "weekly_scoped",
+                    "percent": 22,
+                    "resets_at": "2026-07-27T09:00:00.337141+00:00",
+                    "scope": { "model": { "id": null, "display_name": "Fable" } },
+                },
+            ],
+        });
+        let (model, block) = parse_claude_scoped_weekly(&json).unwrap();
+        assert_eq!(model, "Fable");
+        assert_eq!(block.percent_used, 22.0);
+        assert_eq!(
+            block.resets_at.unwrap().to_rfc3339(),
+            "2026-07-27T09:00:00.337141+00:00"
+        );
+    }
+
+    #[test]
+    fn claude_scoped_weekly_absent_when_no_scoped_entry() {
+        let json = serde_json::json!({
+            "limits": [{ "kind": "weekly_all", "percent": 14 }],
+        });
+        assert!(parse_claude_scoped_weekly(&json).is_none());
+    }
+
+    #[test]
+    fn claude_scoped_weekly_falls_back_when_model_unnamed() {
+        let json = serde_json::json!({
+            "limits": [{ "kind": "weekly_scoped", "percent": 5 }],
+        });
+        let (model, block) = parse_claude_scoped_weekly(&json).unwrap();
+        assert_eq!(model, "Scoped");
+        assert_eq!(block.percent_used, 5.0);
     }
 }
