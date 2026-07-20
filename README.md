@@ -1,6 +1,6 @@
 # clui
 
-A ratatui TUI that renders Claude Code, Codex (OpenAI), and Kimi Code usage
+A ratatui TUI that renders Claude Code, Kimi Code, and Codex (OpenAI) usage
 limits as a grid of cards, each with a circular progress gauge, the limit
 name, and a human-friendly reset time.
 
@@ -13,6 +13,12 @@ name, and a human-friendly reset time.
 │ ⣿⣿    10%    ⢸⣿⡇  Block      ││ ⣿⣿    10%    ⢸⣿⡇  Resets Mon 02:00 │
 │ ⢹⣿⣆         ⢀⣾⣿⠁  Resets in  ││ ⢹⣿⣆         ⢀⣾⣿⠁  · 41% through    │
 │   ⠉⠻⢿⣿⣶⣶⣶⣾⣿⠿⠋⁁   3h 54m     ││   ⠉⠻⢿⣿⣶⣶⣶⣾⣿⠿⠋⁁   week             │
+╰──────────────────────────────╯╰────────────────────────────────────╯
+ Kimi Code · Intermediate
+╭──────────────────────────────╮╭────────────────────────────────────╮
+│ ⣼⣿⠃          ⢻⣿⡄  5h Limit   ││ ⣼⣿⠃          ⢻⣿⡄  Weekly           │
+│ ⣿⣿    22%    ⢸⣿⡇  Resets in  ││ ⣿⣿    17%    ⢸⣿⡇  Resets Jul 26    │
+│ ⢹⣿⣆         ⢀⣾⣿⠁  4h 10m     ││ ⢹⣿⣆         ⢀⣾⣿⠁  06:59            │
 ╰──────────────────────────────╯╰────────────────────────────────────╯
  Codex · Plus
 ╭──────────────────────────────╮╭────────────────────────────────────╮

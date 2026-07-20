@@ -1158,17 +1158,24 @@ fn render_app(frame: &mut Frame, app: &App) {
         .constraints([Constraint::Min(0), Constraint::Length(1)])
         .split(frame.area());
 
-    let codex_title = match app.codex.as_ref().and_then(|c| c.plan.as_deref()) {
+    // " Codex · Plus" — the plan tail is dropped when the API doesn't name one.
+    let plan_title = |name: &'static str, plan: Option<&str>| match plan {
         Some(plan) => Line::from(vec![
-            Span::styled(" Codex ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(" {name} "),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
             Span::styled(format!("· {plan}"), Style::default().fg(theme.dim)),
         ]),
         None => Line::from(Span::styled(
-            " Codex",
+            format!(" {name}"),
             Style::default().add_modifier(Modifier::BOLD),
         )),
     };
+    let kimi_title = plan_title("Kimi Code", app.kimi.as_ref().and_then(|k| k.plan.as_deref()));
+    let codex_title = plan_title("Codex", app.codex.as_ref().and_then(|c| c.plan.as_deref()));
 
+    // Order is deliberate: Claude Code, then Kimi Code, then Codex.
     let mut rows = Vec::new();
     provider_rows(
         Provider {
@@ -1187,28 +1194,18 @@ fn render_app(frame: &mut Frame, app: &App) {
     );
     provider_rows(
         Provider {
-            cards: app.codex.as_ref().map(build_codex_cards),
-            error: app.codex_error.clone(),
-            title: codex_title,
+            cards: app.kimi.as_ref().map(build_kimi_cards),
+            error: app.kimi_error.clone(),
+            title: kimi_title,
         },
         &mut rows,
         theme,
     );
-    let kimi_title = match app.kimi.as_ref().and_then(|k| k.plan.as_deref()) {
-        Some(plan) => Line::from(vec![
-            Span::styled(" Kimi Code ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(format!("· {plan}"), Style::default().fg(theme.dim)),
-        ]),
-        None => Line::from(Span::styled(
-            " Kimi Code",
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-    };
     provider_rows(
         Provider {
-            cards: app.kimi.as_ref().map(build_kimi_cards),
-            error: app.kimi_error.clone(),
-            title: kimi_title,
+            cards: app.codex.as_ref().map(build_codex_cards),
+            error: app.codex_error.clone(),
+            title: codex_title,
         },
         &mut rows,
         theme,
