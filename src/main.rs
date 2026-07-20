@@ -36,6 +36,9 @@ const USER_AGENT: &str = concat!("clui/", env!("CARGO_PKG_VERSION"));
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const CODEX_REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const KIMI_USAGE_URL: &str = "https://api.kimi.com/coding/v1/usages";
+const KIMI_REFRESH_URL: &str = "https://auth.kimi.com/api/oauth/token";
+const KIMI_CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
 
 // ---------- theme ----------
 
@@ -108,9 +111,18 @@ struct CodexUsage {
     plan: Option<String>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct KimiUsage {
+    five_hour: Option<UsageBlock>,
+    five_hour_label: Option<String>,
+    weekly: Option<UsageBlock>,
+    plan: Option<String>,
+}
+
 enum Msg {
     Claude(Result<ClaudeUsage, PollError>),
     Codex(Result<CodexUsage, PollError>),
+    Kimi(Result<KimiUsage, PollError>),
 }
 
 // A failed poll, with enough structure for the UI to decide how loudly to
@@ -451,6 +463,213 @@ fn fetch_codex() -> Result<CodexUsage, FetchFailure> {
     }
 }
 
+// ---------- Kimi Code ----------
+// OAuth device-flow credentials live in ~/.kimi-code/credentials/kimi-code.json.
+// Access tokens last ~15 minutes, so most polls reuse the stored token and
+// refresh only once expired — rotated tokens are persisted back, since
+// refresh tokens are single-use.
+
+fn kimi_creds_path() -> PathBuf {
+    std::env::var("KIMI_CODE_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".kimi-code"))
+        .join("credentials/kimi-code.json")
+}
+
+// POST auth.kimi.com/api/oauth/token (form-encoded) and persist rotated
+// tokens back to the credentials file, preserving unrelated keys.
+fn refresh_kimi_tokens(
+    path: &PathBuf,
+    creds: &mut serde_json::Value,
+) -> Result<String, FetchFailure> {
+    let refresh_token = creds
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| FetchFailure::other("no refresh token in kimi-code.json"))?
+        .to_string();
+    let resp = ureq::post(KIMI_REFRESH_URL)
+        .set("Content-Type", "application/x-www-form-urlencoded")
+        .set("User-Agent", USER_AGENT)
+        .timeout(Duration::from_secs(10))
+        .send_string(&format!(
+            "client_id={KIMI_CLIENT_ID}&grant_type=refresh_token&refresh_token={}",
+            urlencode(&refresh_token)
+        ))
+        .map_err(failure_from_ureq)?;
+    let json: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| FetchFailure::other(format!("token refresh failed: {e}")))?;
+    let access = json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| FetchFailure::other("token refresh returned no access_token"))?
+        .to_string();
+    creds["access_token"] = access.clone().into();
+    if let Some(rt) = json.get("refresh_token").and_then(|v| v.as_str()) {
+        creds["refresh_token"] = rt.into();
+    }
+    let expires_in = json
+        .get("expires_in")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(900);
+    creds["expires_at"] = (Utc::now().timestamp() + expires_in).into();
+    if let Ok(serialized) = serde_json::to_string_pretty(creds) {
+        let _ = std::fs::write(path, serialized);
+    }
+    Ok(access)
+}
+
+fn urlencode(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => c.to_string(),
+            _ => format!("%{:02X}", c as u32),
+        })
+        .collect()
+}
+
+// Payload numbers arrive as strings ("limit": "100"); accept either form.
+fn json_num(v: Option<&serde_json::Value>) -> Option<f64> {
+    match v? {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn json_rfc3339(v: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
+    v.and_then(|r| r.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+// "used" may be absent; fall back to limit - remaining (Kimi CLI's toUsageRow).
+fn kimi_block(detail: &serde_json::Value) -> Option<UsageBlock> {
+    let limit = json_num(detail.get("limit"));
+    let used = json_num(detail.get("used")).or_else(|| {
+        Some(limit? - json_num(detail.get("remaining"))?)
+    })?;
+    let percent_used = match limit {
+        Some(l) if l > 0.0 => (used / l) * 100.0,
+        _ => return None,
+    };
+    Some(UsageBlock {
+        percent_used,
+        resets_at: json_rfc3339(detail.get("resetTime")),
+    })
+}
+
+fn request_kimi_usage(token: &str) -> Result<KimiUsage, FetchFailure> {
+    let resp = ureq::get(KIMI_USAGE_URL)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Accept", "application/json")
+        .set("User-Agent", USER_AGENT)
+        .timeout(Duration::from_secs(10))
+        .call()
+        .map_err(failure_from_ureq)?;
+    let json: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| FetchFailure::other(format!("Failed to load usage data: {e}")))?;
+
+    let weekly = json.get("usage").and_then(kimi_block);
+    // Windowed limits: the widest minute-based window (300 min = 5 hours),
+    // labeled like the CLI's limitLabel ("5h limit" / "45m limit").
+    let window_item = json
+        .get("limits")
+        .and_then(|l| l.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item.pointer("/window/timeUnit")
+                .and_then(|u| u.as_str())
+                .is_some_and(|u| u.contains("MINUTE"))
+        })
+        .max_by_key(|item| {
+            item.pointer("/window/duration")
+                .and_then(|d| d.as_i64())
+                .unwrap_or(0)
+        });
+    let five_hour = window_item.and_then(|item| {
+        let detail = item.get("detail").unwrap_or(item);
+        kimi_block(detail)
+    });
+    let five_hour_label = five_hour.as_ref().map(|_| {
+        window_item
+            .and_then(|item| item.pointer("/window/duration").and_then(|d| d.as_i64()))
+            .map(kimi_window_label)
+            .unwrap_or_else(|| "5h Limit".into())
+    });
+
+    Ok(KimiUsage {
+        five_hour,
+        five_hour_label,
+        weekly,
+        plan: json
+            .pointer("/user/membership/level")
+            .and_then(|l| l.as_str())
+            .map(format_kimi_level),
+    })
+}
+
+fn kimi_window_label(minutes: i64) -> String {
+    if minutes >= 60 && minutes % 60 == 0 {
+        format!("{}h Limit", minutes / 60)
+    } else {
+        format!("{minutes}m Limit")
+    }
+}
+
+// "LEVEL_INTERMEDIATE" → "Intermediate".
+fn format_kimi_level(level: &str) -> String {
+    let stripped = level.strip_prefix("LEVEL_").unwrap_or(level);
+    stripped
+        .split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn fetch_kimi() -> Result<KimiUsage, FetchFailure> {
+    let path = kimi_creds_path();
+    let raw = std::fs::read_to_string(&path).map_err(|_| {
+        FetchFailure::other("Not available. Run `kimi login` to sign in.")
+    })?;
+    let mut creds: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| FetchFailure::other(format!("bad kimi-code.json: {e}")))?;
+
+    let expires_at = creds.get("expires_at").and_then(|v| v.as_i64()).unwrap_or(0);
+    let token = creds
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    match token.filter(|_| Utc::now().timestamp() + 60 < expires_at) {
+        Some(t) => match request_kimi_usage(&t) {
+            Ok(usage) => Ok(usage),
+            Err(f) if !f.rate_limited => {
+                // Stored token rejected early — refresh once and retry.
+                let t = refresh_kimi_tokens(&path, &mut creds)?;
+                request_kimi_usage(&t)
+            }
+            Err(f) => Err(f),
+        },
+        None => {
+            let t = refresh_kimi_tokens(&path, &mut creds)?;
+            request_kimi_usage(&t)
+        }
+    }
+}
+
 // ---------- disk cache ----------
 // Successful fetches are persisted so a fresh launch paints immediately and,
 // while the cache is younger than BASE_INTERVAL, skips the startup request —
@@ -521,6 +740,35 @@ fn codex_to_json(u: &CodexUsage) -> serde_json::Value {
 fn codex_from_json(v: &serde_json::Value) -> CodexUsage {
     CodexUsage {
         session: block_from_json(v.get("session")),
+        weekly: block_from_json(v.get("weekly")),
+        plan: v.get("plan").and_then(|p| p.as_str()).map(str::to_string),
+    }
+}
+
+fn kimi_to_json(u: &KimiUsage) -> serde_json::Value {
+    let mut o = serde_json::Map::new();
+    if let Some(b) = &u.five_hour {
+        o.insert("five_hour".into(), block_to_json(b));
+    }
+    if let Some(l) = &u.five_hour_label {
+        o.insert("five_hour_label".into(), l.clone().into());
+    }
+    if let Some(b) = &u.weekly {
+        o.insert("weekly".into(), block_to_json(b));
+    }
+    if let Some(p) = &u.plan {
+        o.insert("plan".into(), p.clone().into());
+    }
+    serde_json::Value::Object(o)
+}
+
+fn kimi_from_json(v: &serde_json::Value) -> KimiUsage {
+    KimiUsage {
+        five_hour: block_from_json(v.get("five_hour")),
+        five_hour_label: v
+            .get("five_hour_label")
+            .and_then(|l| l.as_str())
+            .map(str::to_string),
         weekly: block_from_json(v.get("weekly")),
         plan: v.get("plan").and_then(|p| p.as_str()).map(str::to_string),
     }
@@ -630,7 +878,7 @@ fn week_progress_percent(reset: DateTime<Utc>) -> i64 {
 // ---------- cards ----------
 
 struct Card {
-    label: &'static str,
+    label: String,
     subtitle: String,
     percent: f64,
 }
@@ -639,7 +887,7 @@ fn build_claude_cards(data: &ClaudeUsage) -> Vec<Card> {
     let mut cards = Vec::new();
     if let Some(b) = &data.five_hour {
         cards.push(Card {
-            label: "5-Hour Block",
+            label: "5-Hour Block".into(),
             subtitle: b
                 .resets_at
                 .map(|r| format!("Resets in {}", format_time_remaining(r)))
@@ -649,7 +897,7 @@ fn build_claude_cards(data: &ClaudeUsage) -> Vec<Card> {
     }
     if let Some(b) = &data.seven_day {
         cards.push(Card {
-            label: "7-Day Rolling",
+            label: "7-Day Rolling".into(),
             subtitle: b
                 .resets_at
                 .map(|r| {
@@ -665,7 +913,7 @@ fn build_claude_cards(data: &ClaudeUsage) -> Vec<Card> {
     }
     if let Some(b) = &data.seven_day_opus {
         cards.push(Card {
-            label: "Opus Weekly",
+            label: "Opus Weekly".into(),
             subtitle: b
                 .resets_at
                 .map(|r| format!("Resets {}", format_reset_date(r)))
@@ -680,7 +928,7 @@ fn build_codex_cards(data: &CodexUsage) -> Vec<Card> {
     let mut cards = Vec::new();
     if let Some(b) = &data.session {
         cards.push(Card {
-            label: "Session",
+            label: "Session".into(),
             subtitle: b
                 .resets_at
                 .map(|r| format!("Resets in {}", format_time_remaining(r)))
@@ -690,7 +938,35 @@ fn build_codex_cards(data: &CodexUsage) -> Vec<Card> {
     }
     if let Some(b) = &data.weekly {
         cards.push(Card {
-            label: "Weekly",
+            label: "Weekly".into(),
+            subtitle: b
+                .resets_at
+                .map(|r| format!("Resets {}", format_reset_date(r)))
+                .unwrap_or_default(),
+            percent: b.percent_used,
+        });
+    }
+    cards
+}
+
+fn build_kimi_cards(data: &KimiUsage) -> Vec<Card> {
+    let mut cards = Vec::new();
+    if let Some(b) = &data.five_hour {
+        cards.push(Card {
+            label: data
+                .five_hour_label
+                .clone()
+                .unwrap_or_else(|| "5h Limit".into()),
+            subtitle: b
+                .resets_at
+                .map(|r| format!("Resets in {}", format_time_remaining(r)))
+                .unwrap_or_default(),
+            percent: b.percent_used,
+        });
+    }
+    if let Some(b) = &data.weekly {
+        cards.push(Card {
+            label: "Weekly Limit".into(),
             subtitle: b
                 .resets_at
                 .map(|r| format!("Resets {}", format_reset_date(r)))
@@ -805,7 +1081,7 @@ fn render_card(frame: &mut Frame, area: Rect, card: &Card, theme: &Theme) {
     let pad = text_area.height.saturating_sub(3) / 2;
     let mut lines: Vec<Line> = (0..pad).map(|_| Line::raw("")).collect();
     lines.push(Line::from(Span::styled(
-        card.label,
+        card.label.clone(),
         Style::default().add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::raw(""));
@@ -869,6 +1145,8 @@ struct App {
     claude_error: Option<PollError>,
     codex: Option<CodexUsage>,
     codex_error: Option<PollError>,
+    kimi: Option<KimiUsage>,
+    kimi_error: Option<PollError>,
     last_updated: Option<DateTime<Local>>,
     theme: Theme,
 }
@@ -912,6 +1190,25 @@ fn render_app(frame: &mut Frame, app: &App) {
             cards: app.codex.as_ref().map(build_codex_cards),
             error: app.codex_error.clone(),
             title: codex_title,
+        },
+        &mut rows,
+        theme,
+    );
+    let kimi_title = match app.kimi.as_ref().and_then(|k| k.plan.as_deref()) {
+        Some(plan) => Line::from(vec![
+            Span::styled(" Kimi Code ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(format!("· {plan}"), Style::default().fg(theme.dim)),
+        ]),
+        None => Line::from(Span::styled(
+            " Kimi Code",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+    };
+    provider_rows(
+        Provider {
+            cards: app.kimi.as_ref().map(build_kimi_cards),
+            error: app.kimi_error.clone(),
+            title: kimi_title,
         },
         &mut rows,
         theme,
@@ -1072,7 +1369,7 @@ fn format_delay(d: Duration) -> String {
 // ---------- cli ----------
 
 const HELP: &str = "\
-clui — TUI for Claude Code and Codex usage limits
+clui — TUI for Claude Code, Codex, and Kimi Code usage limits
 
 USAGE
   clui [OPTIONS]
@@ -1116,22 +1413,27 @@ fn main() -> io::Result<()> {
     let mut cache = DiskCache::load();
     let claude_cached = cache.provider("claude", claude_from_json);
     let codex_cached = cache.provider("codex", codex_from_json);
+    let kimi_cached = cache.provider("kimi", kimi_from_json);
     let claude_delay = startup_delay(claude_cached.as_ref().map(|c| c.fetched_at));
     let codex_delay = startup_delay(codex_cached.as_ref().map(|c| c.fetched_at));
+    let kimi_delay = startup_delay(kimi_cached.as_ref().map(|c| c.fetched_at));
     let cached_at = claude_cached
         .as_ref()
         .map(|c| c.fetched_at)
         .into_iter()
         .chain(codex_cached.as_ref().map(|c| c.fetched_at))
+        .chain(kimi_cached.as_ref().map(|c| c.fetched_at))
         .max();
     let claude_seed = claude_cached.map(|c| c.data);
     let codex_seed = codex_cached.map(|c| c.data);
+    let kimi_seed = kimi_cached.map(|c| c.data);
 
     let (tx_msg, rx_msg) = mpsc::channel::<Msg>();
     let (tx_cmd, rx_cmd) = mpsc::channel::<()>();
     thread::spawn(move || {
         let mut claude = Poller::new(claude_delay);
         let mut codex = Poller::new(codex_delay);
+        let mut kimi = Poller::new(kimi_delay);
         loop {
             if let Some(result) = claude.poll(fetch_claude) {
                 if let Ok(data) = &result {
@@ -1149,15 +1451,25 @@ fn main() -> io::Result<()> {
                     return;
                 }
             }
+            if let Some(result) = kimi.poll(fetch_kimi) {
+                if let Ok(data) = &result {
+                    cache.store("kimi", kimi_to_json(data));
+                }
+                if tx_msg.send(Msg::Kimi(result)).is_err() {
+                    return;
+                }
+            }
             let sleep = claude
                 .next
                 .min(codex.next)
+                .min(kimi.next)
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(100));
             match rx_cmd.recv_timeout(sleep) {
                 Ok(()) => {
                     claude.request_now();
                     codex.request_now();
+                    kimi.request_now();
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -1175,6 +1487,8 @@ fn main() -> io::Result<()> {
         claude_error: None,
         codex: codex_seed,
         codex_error: None,
+        kimi: kimi_seed,
+        kimi_error: None,
         last_updated: cached_at.map(|t| t.with_timezone(&Local)),
         theme: light_theme(),
     };
@@ -1196,6 +1510,12 @@ fn main() -> io::Result<()> {
                     app.last_updated = Some(Local::now());
                 }
                 Msg::Codex(Err(e)) => app.codex_error = Some(e),
+                Msg::Kimi(Ok(data)) => {
+                    app.kimi = Some(data);
+                    app.kimi_error = None;
+                    app.last_updated = Some(Local::now());
+                }
+                Msg::Kimi(Err(e)) => app.kimi_error = Some(e),
             }
         }
 
@@ -1246,5 +1566,50 @@ mod tests {
         assert_eq!(t.gauge_color(89.9), t.gauge_mid);
         assert_eq!(t.gauge_color(90.0), t.gauge_high);
         assert_eq!(t.gauge_color(100.0), t.gauge_high);
+    }
+
+    #[test]
+    fn kimi_block_uses_used_over_limit() {
+        let detail = serde_json::json!({
+            "limit": "100",
+            "used": "13",
+            "remaining": "87",
+            "resetTime": "2026-07-26T06:59:36.376311Z",
+        });
+        let b = kimi_block(&detail).unwrap();
+        assert_eq!(b.percent_used, 13.0);
+        assert_eq!(
+            b.resets_at.unwrap().to_rfc3339(),
+            "2026-07-26T06:59:36.376311+00:00"
+        );
+    }
+
+    #[test]
+    fn kimi_block_falls_back_to_limit_minus_remaining() {
+        let detail = serde_json::json!({
+            "limit": "100",
+            "remaining": "100",
+        });
+        let b = kimi_block(&detail).unwrap();
+        assert_eq!(b.percent_used, 0.0);
+        assert!(b.resets_at.is_none());
+    }
+
+    #[test]
+    fn kimi_block_rejects_missing_or_zero_limit() {
+        assert!(kimi_block(&serde_json::json!({"used": "5"})).is_none());
+        assert!(kimi_block(&serde_json::json!({"limit": "0", "used": "5"})).is_none());
+    }
+
+    #[test]
+    fn kimi_level_title_cases() {
+        assert_eq!(format_kimi_level("LEVEL_INTERMEDIATE"), "Intermediate");
+        assert_eq!(format_kimi_level("LEVEL_BASIC"), "Basic");
+    }
+
+    #[test]
+    fn kimi_window_label_picks_hours_for_whole_hours() {
+        assert_eq!(kimi_window_label(300), "5h Limit");
+        assert_eq!(kimi_window_label(45), "45m Limit");
     }
 }
